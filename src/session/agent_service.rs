@@ -23,6 +23,9 @@ pub const MAX_SCRIPT_WAIT: Duration = Duration::from_secs(60);
 /// On top of the script's wait: a target operation the script started (a
 /// flash erase, say) finishes before the device answers.
 const SCRIPT_REPLY_SLACK: Duration = Duration::from_secs(30);
+/// Fresh starts for an incident that grows while it is read; it grows at most
+/// twice (the handler's data, then its outcome).
+const INCIDENT_READ_RESTARTS: u32 = 3;
 
 impl<T: Transport> Session<T> {
     /// Opens an agent session: the device claims the target and starts serving scripts.
@@ -125,6 +128,7 @@ impl<T: Transport> Session<T> {
     /// A whole capture.
     pub fn capture_read(&mut self, capture_id: u32) -> Result<Vec<u8>> {
         let mut data = Vec::new();
+        let mut first_total = None;
         loop {
             let request = CaptureReadRequest {
                 capture_id,
@@ -132,6 +136,10 @@ impl<T: Transport> Session<T> {
             };
             let payload = self.request(CAPTURE_READ, request.encode_to_vec())?;
             let part: CaptureReadResponse = self.decode_response(&payload)?;
+            if *first_total.get_or_insert(part.total) != part.total {
+                // Its slot went to a newer capture: the pieces aren't one capture
+                return Err(Error::State("the capture was replaced while it was read"));
+            }
             let total = part.total as usize;
             if part.data.is_empty() && data.len() < total {
                 return self.wire_error(invalid("CAPTURE_READ made no progress"));
@@ -212,6 +220,8 @@ impl<T: Transport> Session<T> {
     /// A whole incident file.
     pub fn incident_read(&mut self, id: u32) -> Result<Vec<u8>> {
         let mut data = Vec::new();
+        let mut first_total = None;
+        let mut restarts = 0;
         loop {
             let request = IncidentReadRequest {
                 id,
@@ -219,6 +229,17 @@ impl<T: Transport> Session<T> {
             };
             let payload = self.request(INCIDENT_READ, request.encode_to_vec())?;
             let part: IncidentReadResponse = self.decode_response(&payload)?;
+            if *first_total.get_or_insert(part.total) != part.total {
+                // The probe appended to it meanwhile (a handler's data or
+                // outcome) and rewrote the size in its header: read it again
+                restarts += 1;
+                if restarts > INCIDENT_READ_RESTARTS {
+                    return Err(Error::State("the incident kept changing while it was read"));
+                }
+                data.clear();
+                first_total = None;
+                continue;
+            }
             let total = part.total as usize;
             if part.data.is_empty() && data.len() < total {
                 return self.wire_error(invalid("INCIDENT_READ made no progress"));

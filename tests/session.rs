@@ -402,3 +402,45 @@ fn flash_reads_are_exact_with_the_cache_off() {
     }
     assert_eq!(session.request_count(), 3); // attach and both reads
 }
+
+fn incident_part(id: u32, total: u32, data: &[u8]) -> Frame {
+    let part = sidp_agent::agent::proto::IncidentReadResponse {
+        total,
+        data: data.to_vec(),
+    };
+    response(sidp_agent::agent::INCIDENT_READ, id, &part.encode_to_vec())
+}
+
+#[test]
+fn an_incident_that_grows_while_read_is_read_again() {
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    wire.borrow_mut().incoming.extend([
+        incident_part(1, 6000, &[1; 4096]),
+        incident_part(2, 6100, &[2; 1904]), // appended to meanwhile
+        incident_part(3, 6100, &[3; 4096]),
+        incident_part(4, 6100, &[4; 2004]),
+    ]);
+    let mut session = Session::new(Script(wire.clone()), Duration::from_millis(20));
+    let data = session.incident_read(5).unwrap();
+    assert_eq!(data.len(), 6100);
+    assert_eq!((data[0], data[6099]), (3, 4)); // all from the second read
+    assert!(!wire.borrow().closed);
+}
+
+#[test]
+fn a_capture_replaced_while_read_is_refused() {
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    let part = |id, total, data: &[u8]| {
+        let p = sidp_agent::agent::proto::CaptureReadResponse {
+            total,
+            data: data.to_vec(),
+        };
+        response(sidp_agent::agent::CAPTURE_READ, id, &p.encode_to_vec())
+    };
+    wire.borrow_mut()
+        .incoming
+        .extend([part(1, 5000, &[1; 4096]), part(2, 4500, &[2; 404])]);
+    let mut session = Session::new(Script(wire.clone()), Duration::from_millis(20));
+    let e = session.capture_read(3).unwrap_err();
+    assert!(e.to_string().contains("replaced"), "{e}");
+}
