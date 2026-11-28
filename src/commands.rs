@@ -259,6 +259,8 @@ struct BuiltJob {
     images: Vec<(String, Vec<u8>)>,
     /// The script needs network support on the device; `None` without a script.
     script_network: Option<bool>,
+    /// A Cortex-M target, which GDB can debug (not an ESP32).
+    cortex_m: bool,
 }
 
 /// Reads one line from standard input after printing `prompt`. The end of
@@ -355,11 +357,17 @@ fn build_job(source: &JobSource) -> Result<BuiltJob, Box<dyn Error>> {
     if let Some(script) = script {
         images.push((script.asset, script.container));
     }
+    let cortex_m = compiled
+        .job
+        .target
+        .as_ref()
+        .is_some_and(|t| t.cortex_m.is_some());
     Ok(BuiltJob {
         bytes: compiled.job.encode_to_vec(),
         name: compiled.job.name,
         images,
         script_network,
+        cortex_m,
     })
 }
 
@@ -564,6 +572,11 @@ pub fn program_target(
     source: &JobSource,
 ) -> Result<DeviceSession, Box<dyn Error>> {
     let job = build_job(source)?;
+    if !job.cortex_m {
+        // Found out at attach otherwise: after the device's job was replaced
+        // and the target programmed
+        return Err("debugging needs a Cortex-M target; this job is for an ESP32".into());
+    }
     let mut session = connection.open()?;
     set_device_time(&mut session, connection);
     push_built_job(&mut session, &job, Trigger::Manual)?;
