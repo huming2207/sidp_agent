@@ -167,6 +167,30 @@ fn run_is_not_finished_while_the_device_is_still_in_it() {
 }
 
 #[test]
+fn a_run_followed_at_once_by_an_automatic_one_is_seen_or_said_lost() {
+    // Run 7 done, run 8 (an automatic trigger) already started: 7's result stands
+    let next_started = JobStatus {
+        current_run_id: 8,
+        last_result: Some(RunResult {
+            run_id: 7,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (mut session, _) = setup(&[(manage::JOB_GET, next_started.encode_to_vec())]);
+    assert_eq!(
+        manage::wait_for_run(&mut session, 7, Duration::ZERO)
+            .unwrap()
+            .run_id,
+        7
+    );
+    // Run 8 also done between polls: 7's result is gone
+    let (mut session, _) = setup(&[(manage::JOB_GET, job_status(None, 8))]);
+    let e = manage::wait_for_run(&mut session, 7, Duration::ZERO).unwrap_err();
+    assert!(e.to_string().contains("later run"), "{e}");
+}
+
+#[test]
 fn asset_names_follow_device_rules() {
     assert!(manage::is_valid_asset_name("firmware-v1.2_a.bin"));
     let too_long = "a".repeat(32);

@@ -136,6 +136,8 @@ pub fn push_job<T: Transport>(
 
 /// Polls JOB_GET until run `run_id` has a result and the device has left the
 /// run. The result appears first, while the device still writes its log entry.
+/// The device keeps only the last result: one a later run (an automatic
+/// trigger) replaced between polls is gone, and that is an error.
 pub fn wait_for_run<T: Transport>(
     session: &mut Session<T>,
     run_id: u32,
@@ -143,11 +145,16 @@ pub fn wait_for_run<T: Transport>(
 ) -> Result<RunResult> {
     loop {
         let status: JobStatus = session.job_get()?;
-        if status.current_run_id == 0
-            && let Some(result) = status.last_result
-            && result.run_id == run_id
-        {
-            return Ok(result);
+        if let Some(result) = status.last_result {
+            if result.run_id == run_id && status.current_run_id != run_id {
+                return Ok(result);
+            }
+            if result.run_id > run_id {
+                return Err(crate::session::Error::State(
+                    "a later run replaced this run's result before it was read; \
+                     `sidp-agent log pull` has it",
+                ));
+            }
         }
         std::thread::sleep(interval);
     }
