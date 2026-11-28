@@ -75,6 +75,10 @@ impl Secret {
     }
 }
 
+const MAX_SSID: usize = 32;
+const MAX_WIFI_PASSWORD: usize = 64;
+const MAX_SERVER_URL: usize = 127;
+
 /// `network set`.
 pub fn set(
     connection: &Connection,
@@ -87,11 +91,31 @@ pub fn set(
         Some(server) => server,
         None => transport::default_server_url(),
     };
-    if !server_url.starts_with("ws://") {
-        return Err("--server must start with ws://".into());
+    // The device's limits (manage.options, less the terminator), checked
+    // before asking for passwords or touching the device
+    let host = server_url
+        .strip_prefix("ws://")
+        .ok_or("--server must start with ws://")?;
+    if host.split(['/', ':']).next().is_none_or(str::is_empty) {
+        return Err("--server needs a host: ws://HOST[:PORT]/".into());
+    }
+    if server_url.len() > MAX_SERVER_URL {
+        return Err(format!("--server is longer than {MAX_SERVER_URL} bytes").into());
+    }
+    if ssid.is_empty() || ssid.len() > MAX_SSID {
+        return Err(format!("--ssid must be 1 to {MAX_SSID} bytes").into());
     }
     let wifi_password =
         wifi_password.resolve("WiFi password (shown as typed; empty for an open network): ")?;
+    if let Some(p) = &wifi_password
+        && !(p.is_empty() || (8..=MAX_WIFI_PASSWORD).contains(&p.len()))
+    {
+        // WPA's: 8 to 63 characters, or 64 hex digits
+        return Err(format!(
+            "the WiFi password must be empty (an open network) or 8 to {MAX_WIFI_PASSWORD} bytes"
+        )
+        .into());
+    }
     let password = password.resolve("Device password for the network (shown as typed): ")?;
     if password.as_deref() == Some("") {
         return Err("the device password must not be empty".into());
