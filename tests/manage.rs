@@ -133,6 +133,14 @@ fn new_job_is_staged_before_activation() {
 }
 
 #[test]
+fn an_upload_offset_past_the_end_is_refused() {
+    let (mut session, wire) = setup(&[(manage::ASSET_BEGIN, begin_response(false, 100))]);
+    let e = manage::push_asset(&mut session, "fw.bin", &[0; 10]).unwrap_err();
+    assert!(e.to_string().contains("more of this asset"), "{e}");
+    assert_eq!(wire.borrow().sent.len(), 1); // no commit of what it holds
+}
+
+#[test]
 fn run_result_is_matched_by_run_id() {
     let (mut session, _) = setup(&[
         (

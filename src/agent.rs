@@ -70,11 +70,19 @@ pub const MAX_INLINE: usize = 7936;
 /// Largest value the device returns from an eval (nanopb max_size, less the NUL).
 pub const MAX_VALUE: usize = 4095;
 
-/// What an agent request's failure status means.
+/// What a request's failure status means: the agent statuses, and the
+/// management ones (`manage::describe_status`) for the rest. The CLI uses it
+/// for every command, so the shared codes are said in words true for all.
 pub fn describe_status(status: i32) -> &'static str {
     match status {
-        2 => "the device refused the request (bad argument, or a capture that is gone)",
-        3 => "this firmware has no agent sessions",
+        2 => {
+            "the device refused the request (a bad argument, a missing file or hash mismatch, \
+             or a capture that is gone)"
+        }
+        3 => {
+            "this firmware doesn't support it (built without agent sessions, the network or \
+             the power profiler)"
+        }
         4 => {
             "the target is busy: a programming run, GDB, an agent session or an exclusive trap \
              has it"
@@ -95,8 +103,8 @@ pub fn describe_status(status: i32) -> &'static str {
             "the device needs a Cortex-M job to know the target: push one with `sidp-agent job push`"
         }
         STATUS_TRAP_ARMED => {
-            "a trap is armed on the device and has the target; its status, events and incidents \
-             can be read, and disarming it frees the target"
+            "a trap is armed on the device: disarm it first (its status, events and incidents \
+             can still be read)"
         }
         _ => crate::manage::describe_status(status),
     }

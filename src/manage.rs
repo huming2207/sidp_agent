@@ -103,6 +103,11 @@ pub fn push_asset<T: Transport>(session: &mut Session<T>, name: &str, data: &[u8
     }
 
     let mut offset = begin.offset as usize;
+    if offset > data.len() {
+        return Err(crate::session::Error::State(
+            "the device holds more of this asset than it is long",
+        ));
+    }
     while offset < data.len() {
         let end = data.len().min(offset + MAX_CHUNK);
         session.asset_write(offset as u32, &data[offset..end])?;
@@ -165,8 +170,11 @@ pub fn describe_status(status: i32) -> &'static str {
     match status {
         2 => "rejected by the device (bad argument, missing file or hash mismatch)",
         3 => "not supported by this firmware",
-        4 => "device busy: a programming run is in progress",
+        4 => {
+            "device busy: a programming run, GDB, an agent session or an exclusive trap has the target"
+        }
         STATUS_LOG_FULL => "production log full: collect it with `sidp-agent log pull`",
+        crate::agent::STATUS_TRAP_ARMED => "a trap is armed on the device: disarm it first",
         STATUS_UNAUTHORIZED => {
             "login refused: wrong password, or the Soul Injector's password was changed"
         }
@@ -186,6 +194,8 @@ pub fn read_log<T: Transport>(
             return Ok(entries);
         };
         if last.id <= after_id {
+            // A wire error closes the session, as every Error::Io does
+            session.close();
             return Err(crate::session::Error::Io(codec::invalid(
                 "production log entry ID did not advance",
             )));
