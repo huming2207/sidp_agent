@@ -227,7 +227,7 @@ enum AgentCommand {
         /// The module; bundle local imports into it.
         file: PathBuf,
         /// How long to print events; 0 until stopped.
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, value_parser = parse_seconds)]
         seconds: f64,
         /// The target firmware's ELF, to name code addresses.
         #[arg(long)]
@@ -407,6 +407,16 @@ enum JobCommand {
         #[arg(long, default_value_t = 0)]
         run_id: u32,
     },
+}
+
+/// A number of seconds, 0 to a year: NaN, negative or infinite ones would
+/// panic or never end.
+fn parse_seconds(text: &str) -> Result<f64, String> {
+    let seconds: f64 = text.parse().map_err(|e| format!("{e}"))?;
+    if !(0.0..=365.0 * 24.0 * 3600.0).contains(&seconds) {
+        return Err("must be 0 to 31536000 (a year)".into());
+    }
+    Ok(seconds)
 }
 
 fn main() -> ExitCode {

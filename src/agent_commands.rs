@@ -154,8 +154,14 @@ pub fn eval(
     let printed = result
         .map_err(Box::<dyn Error>::from)
         .and_then(|r| print_result(&r));
-    session.agent_close()?;
-    printed
+    // A lost connection has ended the session already; its error is the one to show
+    let closed = if session.is_closed() {
+        Ok(())
+    } else {
+        session.agent_close()
+    };
+    printed?;
+    Ok(closed?)
 }
 
 /// Runs a module in a new session and prints its events as JSON lines.
