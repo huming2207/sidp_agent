@@ -1,6 +1,10 @@
 //! Desired hardware breakpoints, run, halt and detach.
 use super::*;
 
+/// Least time to allow a reset: the device may wait 3 s for the core to halt
+/// first, then 1 s for the reset.
+const RESET_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl<T: Transport> Session<T> {
     /// Add a hardware breakpoint locally; the full set is installed by RUN.
     pub fn add_breakpoint(&mut self, address: u32) -> Result<()> {
@@ -62,7 +66,19 @@ impl<T: Transport> Session<T> {
     }
     /// Reset the target and await the stop at its reset vector.
     pub fn reset_halt(&mut self, kind: ResetKind) -> Result<()> {
-        self.empty_request(0x22, vec![kind as u8, 0, 0, 0])?;
+        let timeout = self.timeout.max(RESET_TIMEOUT);
+        match self.request_within(0x22, vec![kind as u8, 0, 0, 0], timeout) {
+            Ok(body) if body.is_empty() => {}
+            Ok(_) => return self.wire_error(invalid("unexpected response payload")),
+            // Refused before anything was done: the old stop still holds
+            Err(e @ Error::Status(2 | 3)) => return Err(e),
+            Err(e) => {
+                // It may have reset the target, and has lost it (TARGET_LOST
+                // comes after this answer): the old stop is gone either way
+                self.stop = None;
+                return Err(e);
+            }
+        }
         self.stop = None;
         self.wait_stopped()
     }

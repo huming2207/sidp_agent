@@ -213,6 +213,16 @@ fn failed_reset_keeps_the_session_open() {
     assert_eq!(session.stop().unwrap().id, 1);
 }
 #[test]
+fn a_reset_that_fails_on_the_target_forgets_the_old_stop() {
+    let (mut session, wire) = setup(15);
+    let mut timed_out = response(0x22, 2, &[]);
+    timed_out.payload = 5i32.to_le_bytes().to_vec(); // STATUS_TIMEOUT: the target is lost
+    wire.borrow_mut().incoming.push_back(timed_out);
+    assert!(session.reset_halt(ResetKind::Nrst).is_err());
+    assert!(!session.is_closed());
+    assert!(session.stop().is_none());
+}
+#[test]
 fn detach_closes_the_physical_connection() {
     let (mut session, wire) = setup(15);
     wire.borrow_mut().incoming.push_back(response(2, 2, &[]));
