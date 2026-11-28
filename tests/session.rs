@@ -551,3 +551,97 @@ fn a_zero_measurement_ends_when_the_profiler_stops_by_itself() {
     assert!(e.to_string().contains("no supply"), "{e}");
     assert!(started.elapsed() < Duration::from_secs(1)); // not the 5 s it asked for
 }
+
+/// GDB's bytes for `packet`: $packet#checksum.
+fn gdb_packet(packet: &str) -> Vec<u8> {
+    let sum = packet.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+    format!("${packet}#{sum:02x}").into_bytes()
+}
+
+/// A device that answers each request when it is sent: `replies` are the
+/// frames for each opcode, in order.
+struct Answering {
+    wire: Rc<RefCell<Wire>>,
+    replies: Vec<(u16, Vec<Frame>)>,
+}
+impl Transport for Answering {
+    fn send(&mut self, frame: &Frame, _: Duration) -> io::Result<()> {
+        let mut wire = self.wire.borrow_mut();
+        wire.sent.push(frame.clone());
+        if let Some(i) = self.replies.iter().position(|(op, _)| *op == frame.opcode) {
+            let (_, frames) = self.replies.remove(i);
+            // A response carries the id of the request it answers
+            wire.incoming.extend(frames.into_iter().map(|mut f| {
+                if f.kind == RESPONSE {
+                    f.id = frame.id;
+                }
+                f
+            }));
+        }
+        Ok(())
+    }
+    fn receive(&mut self, _: Duration) -> io::Result<Option<Frame>> {
+        Ok(self.wire.borrow_mut().incoming.pop_front())
+    }
+    fn close(&mut self) {
+        self.wire.borrow_mut().closed = true;
+    }
+}
+
+#[test]
+fn a_ctrl_c_while_halted_isnt_reported_after_the_next_continue() {
+    use std::io::{Read, Write};
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    let mut breakpoint = stopped(2, false);
+    breakpoint.payload[6] = 1; // reason: breakpoint
+    let [attached, first_stop] = attach_frames(15);
+    let mut already_halted = response(0x21, 2, &[]);
+    already_halted.payload = 11i32.to_le_bytes().to_vec();
+    let transport = Answering {
+        wire: wire.clone(),
+        replies: vec![
+            (1, vec![attached, first_stop]),
+            (0x20, vec![response(0x20, 2, &[]), breakpoint]), // RUN, then the stop
+            (2, vec![response(2, 3, &[])]),                   // DETACH
+            (0x21, vec![already_halted]),                     // HALT, if it is sent
+        ],
+    };
+    let mut session = Session::new(transport, Duration::from_millis(20));
+    session.attach().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let gdb = std::thread::spawn(move || {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut read = |stream: &mut std::net::TcpStream| {
+            let mut buf = [0; 512];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                seen.extend(&buf[..n]);
+            }
+        };
+        stream.write_all(&[0x03]).unwrap(); // ^C with the target halted
+        read(&mut stream);
+        stream.write_all(&gdb_packet("c")).unwrap();
+        read(&mut stream);
+        stream.write_all(b"+").unwrap();
+        stream.write_all(&gdb_packet("D")).unwrap();
+        read(&mut stream);
+        String::from_utf8_lossy(&seen).into_owned()
+    });
+    sidp_agent::gdb::serve(listener, session, false).unwrap();
+    let seen = gdb.join().unwrap();
+    assert!(
+        seen.contains("S05") || seen.contains("T05"),
+        "the breakpoint's stop: {seen}"
+    );
+    assert!(
+        !seen.contains("T02") && !seen.contains("S02"),
+        "a stale SIGINT: {seen}"
+    );
+}

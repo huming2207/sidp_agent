@@ -76,11 +76,7 @@ pub fn serve<T: Transport>(
             },
             Machine::Running(state) => {
                 if let Some(stop) = target.session.stop() {
-                    let signal = match stop.reason {
-                        4 => Signal::SIGINT,
-                        6 | 8 => Signal::SIGSEGV,
-                        _ => Signal::SIGTRAP,
-                    };
+                    let signal = stop_signal(stop.reason);
                     state.report_stop(&mut target, SingleThreadStopReason::Signal(signal))?
                 } else {
                     match next_byte(&mut reader, &mut input)? {
@@ -90,11 +86,19 @@ pub fn serve<T: Transport>(
                 }
             }
             Machine::CtrlCInterrupt(state) => {
-                target.session.halt()?;
-                state.interrupt_handled(
-                    &mut target,
-                    Some(SingleThreadStopReason::Signal(Signal::SIGINT)),
-                )?
+                if target.session.stop().is_some() {
+                    // Already halted: GDB was idle, or the target stopped as
+                    // the ^C crossed it. gdbstub keeps a reason given now
+                    // and reports it right after GDB's next continue, with
+                    // the target running; a stop that crossed the ^C is
+                    // reported from Running with its own reason.
+                    state.interrupt_handled(&mut target, None::<SingleThreadStopReason<u32>>)?
+                } else {
+                    target.session.halt()?;
+                    let reason = target.session.stop().map_or(HALT_REQUEST, |s| s.reason);
+                    let signal = SingleThreadStopReason::Signal(stop_signal(reason));
+                    state.interrupt_handled(&mut target, Some(signal))?
+                }
             }
             Machine::Disconnected(state) => {
                 let clean_detach = matches!(
@@ -111,6 +115,18 @@ pub fn serve<T: Transport>(
         };
     }
 }
+/// SIDP stop reason of a halt request.
+const HALT_REQUEST: u8 = 4;
+
+/// The signal GDB is told for a SIDP stop reason.
+fn stop_signal(reason: u8) -> Signal {
+    match reason {
+        HALT_REQUEST => Signal::SIGINT,
+        6 | 8 => Signal::SIGSEGV,
+        _ => Signal::SIGTRAP,
+    }
+}
+
 /// GDB's side of the connection, sent a packet at a time.
 ///
 /// gdbstub writes a reply byte by byte, and with TCP_NODELAY each byte would be
