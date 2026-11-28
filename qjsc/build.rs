@@ -3,9 +3,8 @@
 //! version matches the device's.
 fn main() {
     let sources = ["dtoa.c", "libregexp.c", "libunicode.c", "quickjs.c"];
-    for file in sources.iter().chain(["quickjs.h"].iter()) {
-        println!("cargo:rerun-if-changed=quickjs/{file}");
-    }
+    // The directory: cargo looks at every file in it, headers included
+    println!("cargo:rerun-if-changed=quickjs");
     println!("cargo:rerun-if-changed=shim.c");
     assert!(
         std::path::Path::new("quickjs/quickjs.c").exists(),
