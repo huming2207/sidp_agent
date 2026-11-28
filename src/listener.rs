@@ -85,16 +85,19 @@ struct Slot {
     peer: SocketAddr,
     writer: Arc<Writer>,
     user: Option<User>,
-    /// A user left with a session open; the device was told "close" and has
-    /// not answered "closed". Nobody else may open a session until it does:
-    /// the target is still being cleaned up, and the device's "closed" would
-    /// otherwise reach the next user as the answer to its "open".
+    /// A user left with a session open (the device was told "close" and has
+    /// not answered "closed"), or with its "open" not answered yet. Nobody
+    /// else may open a session until the device answers: the target is still
+    /// being cleaned up, and the answer would otherwise reach the next user
+    /// as the answer to its own "open".
     cleaning_up: bool,
 }
 
 struct User {
     connection: u64,
     writer: Arc<Writer>,
+    /// It sent "open" and the device hasn't answered "ready" or "busy" yet.
+    opening: bool,
     /// The device answered "ready" and has not sent "closed".
     session: bool,
 }
@@ -218,6 +221,7 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         slot.user = Some(User {
             connection,
             writer: writer.clone(),
+            opening: false,
             session: false,
         });
         who = Some(Peer::User(id.to_owned()));
@@ -298,14 +302,20 @@ fn serve_device(
                     drop(devices);
                     let _ = device.send(OP_TEXT, b"close");
                 }
-                b"closed" => slot.cleaning_up = false,
+                b"closed" | b"busy" => slot.cleaning_up = false,
                 _ => {}
             }
             continue;
         };
+        // Only a user that opened a session gets what the device sends: one
+        // still in its handshake would get frames before its HTTP response
+        if !user.opening && !user.session {
+            continue;
+        }
         if opcode == OP_TEXT {
             match data {
-                b"ready" => user.session = true,
+                b"ready" => (user.opening, user.session) = (false, true),
+                b"busy" => user.opening = false,
                 b"closed" => user.session = false,
                 _ => {}
             }
@@ -346,18 +356,18 @@ fn serve_user(
             _ => continue,
         };
         let device = {
-            let devices = state.devices.lock().unwrap();
-            match devices.get(&id) {
-                Some(slot)
-                    if slot
-                        .user
-                        .as_ref()
-                        .is_some_and(|u| u.connection == connection) =>
-                {
-                    slot.writer.clone()
-                }
-                _ => break, // The device left
+            let mut devices = state.devices.lock().unwrap();
+            let user = devices
+                .get_mut(&id)
+                .and_then(|slot| slot.user.as_mut().map(|u| (u, &slot.writer)))
+                .filter(|(u, _)| u.connection == connection);
+            let Some((user, device)) = user else {
+                break; // The device left
+            };
+            if opcode == OP_TEXT && data == b"open" && !user.session {
+                user.opening = true;
             }
+            device.clone()
         };
         let _ = device.send(opcode, data);
     }
@@ -379,11 +389,18 @@ fn detach(state: &State, id: &str, connection: u64) {
     {
         return;
     }
-    if slot.user.take().is_some_and(|u| u.session) {
+    let Some(user) = slot.user.take() else {
+        return;
+    };
+    if user.session {
         slot.cleaning_up = true;
         let device = slot.writer.clone();
         drop(devices);
         let _ = device.send(OP_TEXT, b"close");
+    } else if user.opening {
+        // Its answer is on the way: "ready" gets a "close" (serve_device),
+        // "busy" ends it
+        slot.cleaning_up = true;
     }
 }
 
@@ -613,6 +630,66 @@ mod tests {
         assert!(listener.devices()[0].in_use);
         // The device leaves first, so the user does not wait for "closed".
         drop(device);
+        drop(ws);
+    }
+
+    #[test]
+    fn a_user_who_leaves_before_the_answer_keeps_it_from_the_next() {
+        let (listener, events) = start();
+        let mut device = device(&listener);
+        events.recv().unwrap();
+        let address = listener.local_addr();
+        let stream = TcpStream::connect(address).unwrap();
+        let (mut raw, _) = tungstenite::client(format!("ws://{address}/{ID}"), stream).unwrap();
+        raw.send(Message::text("open")).unwrap();
+        expect_text(&mut device, "open");
+        // Gone before the device answered
+        raw.get_ref().shutdown(Shutdown::Both).unwrap();
+        for _ in 0..200 {
+            if !listener.devices()[0].in_use {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let next = thread::spawn(move || user(&listener).map(|ws| (ws, listener)));
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !next.is_finished(),
+            "let in while the first open was unanswered"
+        );
+        // The late answer closes that session; the next user's "open" comes after
+        device.send(Message::text("ready")).unwrap();
+        expect_text(&mut device, "close");
+        device.send(Message::text("closed")).unwrap();
+        expect_text(&mut device, "open");
+        device.send(Message::text("ready")).unwrap();
+        let (ws, listener) = next.join().unwrap().unwrap();
+        assert!(listener.devices()[0].in_use);
+        drop(device);
+        drop(ws);
+    }
+
+    #[test]
+    fn a_busy_answer_to_a_user_who_left_frees_the_device() {
+        let (listener, events) = start();
+        let mut device = device(&listener);
+        events.recv().unwrap();
+        let address = listener.local_addr();
+        let stream = TcpStream::connect(address).unwrap();
+        let (mut raw, _) = tungstenite::client(format!("ws://{address}/{ID}"), stream).unwrap();
+        raw.send(Message::text("open")).unwrap();
+        expect_text(&mut device, "open");
+        raw.get_ref().shutdown(Shutdown::Both).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        device.send(Message::text("busy")).unwrap();
+        let next = thread::spawn(move || {
+            expect_text(&mut device, "open");
+            device.send(Message::text("ready")).unwrap();
+            device
+        });
+        let ws = user(&listener).unwrap();
+        drop(next.join().unwrap());
         drop(ws);
     }
 
