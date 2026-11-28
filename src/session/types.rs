@@ -34,7 +34,7 @@ impl Region {
 /// Capabilities and memory map accepted during attach.
 #[derive(Clone, Debug)]
 pub struct TargetInfo {
-    /// ARMv6-M=1, ARMv7-M=2, ARMv7E-M=3.
+    /// ARMv6-M=1, ARMv7-M=2, ARMv7E-M=3, ARMv8-M Baseline=4, ARMv8-M Mainline=5, ARMv8.1-M Mainline=6.
     pub profile: u8,
     /// SIDP capability bits actually advertised by the firmware.
     pub capabilities: u32,

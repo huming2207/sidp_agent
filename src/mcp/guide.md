@@ -90,8 +90,9 @@ request doesn't.
 for the first one: `watch` (with a `capture_id`), `stop` (a halt with no
 watch on it), `console`, `emit` (your `agent.emit(name, data)`), `error`
 (an uncaught exception or unhandled rejection in a script), `result`,
-`runtime` (the runtime ended by itself, and why) and `target` (stopped
-answering, answering again, reset). The probe keeps the last 64 events;
+`runtime` (the runtime ended by itself, and why), `target` (stopped
+answering, answering again, reset) and `incident` (`agent.incident()`
+recorded one: its id, and the data when it fits). The probe keeps the last 64 events;
 `missed` says how many were overwritten before you read them. `console` and
 `emit` share a budget of 20 a second.
 

@@ -158,7 +158,8 @@ const TOOLS: &[Tool] = &[
                       (a watch fired; capture_id names its snapshot), stop (the target halted \
                       with no watch on it), console, emit (agent.emit), error (uncaught in a \
                       script), result (a run/eval that finished after its timeout), runtime \
-                      (the runtime ended by itself), target (lost, back, reset).",
+                      (the runtime ended by itself), target (lost, back, reset), incident \
+                      (agent.incident() recorded one).",
         schema: || {
             json!({
                 "type": "object",
@@ -752,7 +753,15 @@ impl Device {
             Some(s) => json!({
                 "open": true,
                 "cpu_id": agent::hex(s.cpu_id),
-                "profile": match s.profile { 1 => "ARMv6-M", 2 => "ARMv7-M", 3 => "ARMv7E-M", _ => "?" },
+                "profile": match s.profile {
+                    1 => "ARMv6-M",
+                    2 => "ARMv7-M",
+                    3 => "ARMv7E-M",
+                    4 => "ARMv8-M Baseline",
+                    5 => "ARMv8-M Mainline",
+                    6 => "ARMv8.1-M Mainline",
+                    _ => "?",
+                },
                 "fpu": s.fpu,
                 "arena_kb": s.arena_kb,
             }),

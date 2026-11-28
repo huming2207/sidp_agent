@@ -35,6 +35,7 @@ interface TargetError extends Error {
 type Reg =
     | 'r0' | 'r1' | 'r2' | 'r3' | 'r4' | 'r5' | 'r6' | 'r7' | 'r8' | 'r9' | 'r10' | 'r11' | 'r12'
     | 'sp' | 'lr' | 'pc' | 'xpsr' | 'msp' | 'psp' | 'fpscr'
+    | 'cfbp'        // REGSEL 20, below
     | `s${number}`  // s0-s31; these and fpscr are UNSUPPORTED without an FPU
     | number;       // DCRSR REGSEL 0-127; 20 is CONTROL<<24 | FAULTMASK<<16 | BASEPRI<<8 | PRIMASK
 
@@ -78,6 +79,7 @@ declare namespace flash {
      *  write loads the algorithm, resetting the target (~0.55 s); later ones reuse it (~35 ms)
      *  until reset(), resume(), call(), reinit() or a write over its RAM makes the next reload.
      *  Outside the flash, length/count 0 or misaligned: RangeError, target untouched. */
+    /** At most 4096 bytes. */
     function read(addr: number, len: number): Promise<Uint8Array>;
     /** count sectors (the job's sector map, else page_size), the first starting at addr. Needs flash. */
     function erase(addr: number, count: number): Promise<void>;
@@ -117,7 +119,7 @@ interface WatchSpec {
     capture?: {
         regs?: boolean;       // default true (only read while halted)
         fault?: boolean;      // SHCSR CFSR HFSR DFSR MMFAR BFAR AFSR; default true for fault and lockup
-        stack?: number;       // bytes from the stacked frame's SP: default 256 (0 for reset), max 4096
+        stack?: number;       // bytes from the stacked frame's SP, a multiple of 4: default 256 (0 for reset), max 4096
         mem?: [number, number][]; // up to 4 [addr, len], word aligned, len <= 4096
     };                        // stack + mem: at most 12288 bytes
 }
@@ -136,16 +138,17 @@ interface WatchEvent {
     cause: string;            // HardFault, MemManage, BusFault, UsageFault, breakpoint,
                               // watchpoint, external, halt request, lockup, reset
     reflex: 'halt' | 'none' | 'reset';
-    halted: boolean;          // the core was halted for the capture
+    halted: boolean;          // halted now, as the handler finds it: a 'none' or 'reset' reflex
+                              // has let it go already, though the capture was taken halted
     held: boolean;            // the core waits for this handler's verdict
-    pc: number;               // 0 unless halted
+    pc: number;               // where it stopped, read for the capture; 0 if the core wasn't halted then
     captureId: number;        // get_capture; 0 when every capture slot was busy
     incidentId: number;       // in a trap, the incident this firing recorded; else 0
     regs?: Record<string, number>; // r0-r12 sp lr pc xpsr msp psp primask basepri faultmask control
     fault?: { shcsr?: number; cfsr?: number; hfsr?: number; dfsr?: number;
               mmfar?: number; bfar?: number; afsr?: number };
     stack?: { addr: number; data: Uint8Array };
-    mem: { addr: number; data: Uint8Array }[];
+    mem?: { addr: number; data: Uint8Array }[]; // regs, fault, stack and mem: none when captureId is 0
 }
 
 interface WatchInfo {
