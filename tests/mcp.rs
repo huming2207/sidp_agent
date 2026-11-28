@@ -861,6 +861,46 @@ fn a_trap_is_armed_inspected_and_disarmed() {
 }
 
 #[test]
+fn scripts_that_fail_are_tool_errors() {
+    let device = Arc::new(Mutex::new(Device::default()));
+    device.lock().unwrap().results = VecDeque::from([
+        ScriptResult {
+            outcome: 1,
+            error: "ReferenceError: x is not defined".into(),
+            ..Default::default()
+        },
+        ScriptResult {
+            outcome: 3,
+            error: "script ran too long without yielding".into(),
+            ..Default::default()
+        },
+        ScriptResult {
+            outcome: 2,
+            ..Default::default()
+        },
+        ok("1"),
+    ]);
+    let replies = serve(
+        &device,
+        &[
+            init(),
+            call(1, "eval", json!({"code": "x"})),
+            call(2, "eval", json!({"code": "for(;;);"})),
+            call(3, "eval", json!({"code": "await target.delay(9000)"})),
+            call(4, "eval", json!({"code": "1"})),
+        ],
+    );
+    let (v, err) = tool_json(&replies, 1);
+    assert!(err && v["outcome"] == "error" && v["error"] == "ReferenceError: x is not defined");
+    let (v, err) = tool_json(&replies, 2);
+    assert!(err && v["outcome"] == "stopped", "{v}");
+    let (v, err) = tool_json(&replies, 3);
+    assert!(!err && v["outcome"] == "pending", "{v}"); // not done yet is not a failure
+    let (v, err) = tool_json(&replies, 4);
+    assert!(!err && v["value"] == 1, "{v}");
+}
+
+#[test]
 fn a_failing_trap_is_not_armed() {
     let device = Arc::new(Mutex::new(Device::default()));
     device.lock().unwrap().first_result = Some(ScriptResult {
@@ -880,7 +920,7 @@ fn a_failing_trap_is_not_armed() {
         ],
     );
     let (v, err) = tool_json(&replies, 1);
-    assert!(!err, "{v}");
+    assert!(err, "{v}"); // a failure, with the details as JSON
     assert_eq!(v["armed"], false);
     assert_eq!(v["first_run"]["outcome"], "error");
     assert!(device.lock().unwrap().trap.is_none());

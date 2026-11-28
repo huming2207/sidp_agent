@@ -294,7 +294,7 @@ fn call_tool(
         return Ok(json!({ "content": [{ "type": "text", "text": e }], "isError": true }));
     }
     let (text, is_error) = match device.call(name, &args, cancel) {
-        Ok(v) => (serde_json::to_string_pretty(&v).unwrap(), false),
+        Ok((v, failed)) => (serde_json::to_string_pretty(&v).unwrap(), failed),
         Err(e) => (e, true),
     };
     Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))

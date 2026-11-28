@@ -640,8 +640,14 @@ impl Device {
         }
     }
 
-    /// Runs the tool `name`.
-    pub fn call(&mut self, name: &str, args: &Value, cancel: &Cancel) -> ToolResult {
+    /// Runs the tool `name`. The flag is set when the call worked but what it
+    /// ran failed: a script that threw or was stopped, a trap that didn't arm.
+    pub fn call(
+        &mut self,
+        name: &str,
+        args: &Value,
+        cancel: &Cancel,
+    ) -> Result<(Value, bool), String> {
         let mut notes = Vec::new();
         let result = match name {
             "read_docs" => read_docs(args),
@@ -681,6 +687,12 @@ impl Device {
             _ => Err(format!("no tool {name}")),
         };
         let mut value = result?;
+        let ran_badly = |r: &Value| matches!(r["outcome"].as_str(), Some("error" | "stopped"));
+        let failed = match name {
+            "eval" | "run_script" => ran_badly(&value),
+            "arm_trap" => value["armed"] != true || ran_badly(&value["first_run"]),
+            _ => false,
+        };
         if !notes.is_empty() {
             if let Some(map) = value.as_object_mut() {
                 map.insert("notes".into(), notes.into());
@@ -688,7 +700,7 @@ impl Device {
                 value = json!({ "result": value, "notes": notes });
             }
         }
-        Ok(value)
+        Ok((value, failed))
     }
 
     fn device_info(&mut self) -> ToolResult {
