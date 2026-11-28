@@ -767,7 +767,20 @@ pub fn fault_json(f: &FaultRegs) -> Value {
 /// Function symbols of the target's firmware, for naming code addresses.
 #[derive(Debug, Default)]
 pub struct Symbols {
-    funcs: Vec<(u32, u32, String)>, // start, size, name; sorted by start
+    /// One per start address, sorted by it: start, end (exclusive), name.
+    funcs: Vec<(u32, u32, String)>,
+    /// Every function name with its start, aliases at one address included.
+    names: Vec<(String, u32)>,
+}
+
+/// A function symbol as the ELF gives it.
+struct FunctionSymbol {
+    start: u32,
+    size: u32,
+    name: String,
+    weak: bool,
+    /// The end of its section: where a symbol without a size can reach.
+    section_end: Option<u32>,
 }
 
 impl Symbols {
@@ -779,39 +792,78 @@ impl Symbols {
 
     /// Reads the function symbols of ELF data.
     pub fn parse(data: &[u8]) -> io::Result<Self> {
-        use object::{Object, ObjectSymbol, SymbolKind};
+        use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
         let file = object::File::parse(data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        let mut funcs: Vec<(u32, u32, String)> = file
+        let symbols = file
             .symbols()
             .filter(|s| s.kind() == SymbolKind::Text && s.is_definition())
             .filter_map(|s| {
                 let name = s.name().ok()?;
                 let start = u32::try_from(s.address()).ok()? & !1; // Thumb bit
-                (!name.is_empty() && !name.starts_with('$'))
-                    .then(|| (start, u32::try_from(s.size()).unwrap_or(0), name.to_owned()))
+                let section_end = s
+                    .section_index()
+                    .and_then(|i| file.section_by_index(i).ok())
+                    .and_then(|sec| u32::try_from(sec.address() + sec.size()).ok());
+                (!name.is_empty() && !name.starts_with('$')).then(|| FunctionSymbol {
+                    start,
+                    size: u32::try_from(s.size()).unwrap_or(0),
+                    name: name.to_owned(),
+                    weak: s.is_weak(),
+                    section_end,
+                })
             })
             .collect();
-        funcs.sort();
-        funcs.dedup_by_key(|f| f.0);
-        if funcs.is_empty() {
+        Self::from_functions(symbols)
+    }
+
+    fn from_functions(mut symbols: Vec<FunctionSymbol>) -> io::Result<Self> {
+        if symbols.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "no function symbols (stripped?)",
             ));
         }
-        Ok(Self { funcs })
+        let names = symbols.iter().map(|f| (f.name.clone(), f.start)).collect();
+        // Several names at one address (weak aliases of a default handler, a
+        // label at a function's start): the one describe() shows is the sized
+        // one, then a global one, then the first by name
+        symbols.sort_by(|a, b| {
+            (a.start, std::cmp::Reverse(a.size), a.weak, &a.name).cmp(&(
+                b.start,
+                std::cmp::Reverse(b.size),
+                b.weak,
+                &b.name,
+            ))
+        });
+        symbols.dedup_by_key(|f| f.start);
+        let funcs = symbols
+            .into_iter()
+            .map(|f| {
+                // Without a size it reaches the next function (describe()
+                // finds that one first) or its section's end, not all memory
+                let end = if f.size != 0 {
+                    f.start.saturating_add(f.size)
+                } else {
+                    f.section_end
+                        .filter(|&end| end > f.start)
+                        .unwrap_or(f.start.saturating_add(2))
+                };
+                (f.start, end, f.name)
+            })
+            .collect();
+        Ok(Self { funcs, names })
     }
 
     /// `name+0x12` for an address inside a function, `None` outside them all.
     pub fn describe(&self, addr: u32) -> Option<String> {
         let addr = addr & !1;
         let i = self.funcs.partition_point(|f| f.0 <= addr).checked_sub(1)?;
-        let (start, size, name) = &self.funcs[i];
-        let offset = addr - start;
-        if *size != 0 && offset >= *size {
+        let (start, end, name) = &self.funcs[i];
+        if addr >= *end {
             return None;
         }
+        let offset = addr - start;
         Some(if offset == 0 {
             name.clone()
         } else {
@@ -821,7 +873,7 @@ impl Symbols {
 
     /// The address of a function, for scripts that set breakpoints by name.
     pub fn address_of(&self, name: &str) -> Option<u32> {
-        self.funcs.iter().find(|f| f.2 == name).map(|f| f.0)
+        self.names.iter().find(|f| f.0 == name).map(|f| f.1)
     }
 
     /// Number of functions known.
@@ -923,13 +975,11 @@ mod tests {
 
     #[test]
     fn stack_code_names_return_addresses() {
-        let syms = Symbols {
-            funcs: vec![
-                (0x0800_0100, 0x40, "divide".into()),
-                (0x0800_0140, 0x40, "average".into()),
-                (0x0800_0180, 0x40, "main".into()),
-            ],
-        };
+        let syms = symbols(&[
+            (0x0800_0100, 0x40, "divide", false),
+            (0x0800_0140, 0x40, "average", false),
+            (0x0800_0180, 0x40, "main", false),
+        ]);
         let mut words = vec![1u32, 0, 0, 0, 0, 0x0800_0151, 0x0800_010e, 0x0100_0000]; // frame
         words.extend([
             0x2000_0ff0,
@@ -992,16 +1042,67 @@ mod tests {
         assert!(Capture::parse(&b).is_err());
     }
 
+    /// Functions in one text section 0x0-0x1000: (start, size, name, weak).
+    fn symbols(list: &[(u32, u32, &str, bool)]) -> Symbols {
+        let list = list
+            .iter()
+            .map(|&(start, size, name, weak)| FunctionSymbol {
+                start,
+                size,
+                name: name.into(),
+                weak,
+                section_end: Some(0x1000),
+            })
+            .collect();
+        Symbols::from_functions(list).unwrap()
+    }
+
     #[test]
     fn symbols_name_addresses() {
-        let s = Symbols {
-            funcs: vec![(0x100, 0x20, "main".into()), (0x200, 0, "handler".into())],
-        };
+        let s = symbols(&[(0x100, 0x20, "main", false), (0x200, 0, "handler", false)]);
         assert_eq!(s.describe(0x101).as_deref(), Some("main"));
         assert_eq!(s.describe(0x112).as_deref(), Some("main+0x12"));
         assert_eq!(s.describe(0x120), None);
         assert_eq!(s.describe(0x2f0).as_deref(), Some("handler+0xf0"));
         assert_eq!(s.describe(0x50), None);
         assert_eq!(s.address_of("handler"), Some(0x200));
+    }
+
+    #[test]
+    fn a_label_without_a_size_ends_with_its_section() {
+        let s = symbols(&[(0x100, 0x20, "main", false), (0x200, 0, "_fini", false)]);
+        assert_eq!(s.describe(0xffe).as_deref(), Some("_fini+0xdfe"));
+        assert_eq!(s.describe(0x1000), None);
+        assert_eq!(s.describe(0x2000_0101), None); // a RAM pointer on the stack
+        assert_eq!(s.describe(0xffff_ffff), None); // stack fill
+    }
+
+    #[test]
+    fn aliases_keep_their_names_and_the_function_its_own() {
+        // A startup file's weak handlers, all the default handler, and a label
+        let s = symbols(&[
+            (0x2b8, 8, "SysTick_Handler", true),
+            (0x2b8, 8, "Default_Handler", false),
+            (0x2b8, 8, "BusFault_Handler", true),
+            (0x300, 0, "loop", false),
+            (0x300, 0x10, "work", false),
+        ]);
+        assert_eq!(s.describe(0x2b8).as_deref(), Some("Default_Handler"));
+        assert_eq!(s.describe(0x304).as_deref(), Some("work+0x4"));
+        for name in ["SysTick_Handler", "BusFault_Handler", "Default_Handler"] {
+            assert_eq!(s.address_of(name), Some(0x2b8), "{name}");
+        }
+        assert_eq!(s.address_of("loop"), Some(0x300));
+    }
+
+    #[test]
+    #[ignore = "needs SIDP_TEST_ELF, a Cortex-M firmware ELF"]
+    fn reads_a_real_elf() {
+        let path = std::env::var("SIDP_TEST_ELF").unwrap();
+        let s = Symbols::load(Path::new(&path)).unwrap();
+        let default = s.address_of("Default_Handler").unwrap();
+        assert_eq!(s.address_of("SysTick_Handler"), Some(default));
+        assert_eq!(s.describe(default).as_deref(), Some("Default_Handler"));
+        assert_eq!(s.describe(0x2000_0101), None);
     }
 }
