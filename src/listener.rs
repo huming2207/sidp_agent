@@ -11,14 +11,14 @@
 //! One thread per connection reads from it. Writes go straight to the other
 //! side's socket, one whole WebSocket frame at a time under that socket's lock,
 //! so forwarding adds no polling delay.
-use crate::transport::bind;
+use crate::transport::{bind, websocket_config};
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -35,6 +35,9 @@ pub const DEVICE_HEADER: &str = "X-SIDP-Device";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A device pings every 10 s; one silent this long is gone.
 const DEVICE_SILENCE: Duration = Duration::from_secs(30);
+/// Connections served at once (each has a thread); more are closed at once.
+/// Devices, the users of them, and handshakes in progress.
+const MAX_CONNECTIONS: usize = 64;
 
 /// What the listener reports as devices come and go.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +79,7 @@ type EventSink = Box<dyn Fn(Event) + Send + Sync>;
 struct State {
     devices: Mutex<HashMap<String, Slot>>,
     next_id: AtomicU64,
+    connections: AtomicUsize,
     events: EventSink,
 }
 
@@ -114,6 +118,7 @@ impl Listener {
         let state = Arc::new(State {
             devices: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            connections: AtomicUsize::new(0),
             events: Box::new(events),
         });
         let shared = state.clone();
@@ -149,14 +154,28 @@ pub fn is_device_id(id: &str) -> bool {
     id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
 }
 
+/// One of the MAX_CONNECTIONS; given back when the connection's thread ends
+/// (or never starts), panicking or not.
+struct ConnectionSlot(Arc<State>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn accept_loop(listener: TcpListener, state: Arc<State>) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let state = state.clone();
+        if state.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+            state.connections.fetch_sub(1, Ordering::Relaxed);
+            continue; // dropped: closed
+        }
+        let slot = ConnectionSlot(state.clone());
         let _ = thread::Builder::new()
             .name("sidp-connection".into())
             .spawn(move || {
-                let _ = serve(&state, stream);
+                let _ = serve(&slot.0, stream);
             });
     }
 }
@@ -227,7 +246,8 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         who = Some(Peer::User(id.to_owned()));
         Ok(response)
     };
-    let socket = match tungstenite::accept_hdr(duplex, check) {
+    let socket = match tungstenite::accept_hdr_with_config(duplex, check, Some(websocket_config()))
+    {
         Ok(socket) => socket,
         Err(_) => {
             // A user attached during the handshake, which then failed.
@@ -479,7 +499,7 @@ impl Write for Duplex {
 mod tests {
     use super::*;
     use crate::{
-        codec::{Frame, LOG},
+        codec::{Frame, LOG, MAX_FRAME},
         transport::{Transport, WebSocket},
     };
     use std::sync::mpsc;
@@ -713,6 +733,20 @@ mod tests {
             }
         };
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn a_message_bigger_than_a_frame_ends_the_connection() {
+        let (listener, events) = start();
+        let mut device = device(&listener);
+        events.recv().unwrap();
+        device
+            .send(Message::Binary(vec![0; MAX_FRAME + 1].into()))
+            .unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Disconnected { id: ID.into() }
+        );
     }
 
     #[test]

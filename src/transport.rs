@@ -1,6 +1,6 @@
 //! Complete-frame transport boundary. USB uses SLIP; WebSocket carries one
 //! SIDP frame per binary message.
-use crate::codec::{Frame, SlipDecoder, slip_encode};
+use crate::codec::{Frame, MAX_FRAME, SlipDecoder, slip_encode};
 use serialport::SerialPort;
 use std::{
     collections::VecDeque,
@@ -8,7 +8,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
-use tungstenite::Message;
+use tungstenite::{Message, protocol::WebSocketConfig};
 
 /// Ordered SIDP message transport for a single physical connection.
 ///
@@ -276,7 +276,7 @@ impl WebSocket {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(WEBSOCKET_HANDSHAKE_TIMEOUT))?;
         stream.set_write_timeout(Some(WEBSOCKET_HANDSHAKE_TIMEOUT))?;
-        let socket = tungstenite::accept(stream)
+        let socket = tungstenite::accept_with_config(stream, Some(websocket_config()))
             .map_err(|e| io::Error::other(format!("WebSocket handshake with {peer}: {e}")))?;
         Self::open(socket, peer)
     }
@@ -312,7 +312,11 @@ impl WebSocket {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(WEBSOCKET_HANDSHAKE_TIMEOUT))?;
         stream.set_write_timeout(Some(WEBSOCKET_HANDSHAKE_TIMEOUT))?;
-        let socket = match tungstenite::client(format!("ws://{address}/{device_id}"), stream) {
+        let socket = match tungstenite::client::client_with_config(
+            format!("ws://{address}/{device_id}"),
+            stream,
+            Some(websocket_config()),
+        ) {
             Ok((socket, _)) => socket,
             Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))) => {
                 let (kind, text) = match response.status().as_u16() {
@@ -410,6 +414,16 @@ impl WebSocket {
             .as_mut()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
     }
+}
+
+/// WebSocket limits for SIDP: one frame per message, at most `MAX_FRAME`
+/// bytes. tungstenite's defaults (16 MiB frames, 64 MiB messages) would let
+/// any peer on the network make this computer buffer that much.
+pub(crate) fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(2 * MAX_FRAME)
+        .max_frame_size(Some(MAX_FRAME))
+        .max_message_size(Some(MAX_FRAME))
 }
 
 /// A socket timeout; zero means no timeout to the OS, so wait at least 1 ms.
