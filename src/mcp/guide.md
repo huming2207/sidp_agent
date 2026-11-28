@@ -3,7 +3,7 @@
 A Soul Injector is a debug probe for Cortex-M targets. These tools run
 JavaScript **on the probe**, next to the target, so a script can react to the
 target within milliseconds, even when you are thinking. The script API is in
-`si://api.d.ts`.
+`si://api.d.ts` (or `read_docs` with `topic: "api"`).
 
 ## Sessions
 

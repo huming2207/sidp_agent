@@ -34,6 +34,11 @@ pub struct Options {
     pub symbols: Option<Symbols>,
 }
 
+/// How to drive the target: the si://guide resource and read_docs.
+pub const GUIDE: &str = include_str!("guide.md");
+/// The script API's declarations: the si://api.d.ts resource and read_docs.
+pub const API: &str = include_str!("api.d.ts");
+
 const DEFAULT_WAIT_MS: u64 = 5000;
 const MAX_WAIT_MS: u64 = 60_000;
 const DEFAULT_EVENT_WAIT_MS: u64 = 10_000;
@@ -65,6 +70,25 @@ fn wait_arg(what: &str) -> Value {
 }
 
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "read_docs",
+        title: "Read the script docs",
+        description: "The guide (sessions, permissions, watches, events, captures, traps) and the \
+                      TypeScript declarations of everything scripts can call. Read both before the \
+                      first eval, run_script or arm_trap: the API is not Node's or a browser's. \
+                      Same text as the si://guide and si://api.d.ts resources.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "enum": ["guide", "api"],
+                               "description": "Only one of them; both when absent." },
+                },
+                "additionalProperties": false,
+            })
+        },
+        read_only: true,
+    },
     Tool {
         name: "device_info",
         title: "Device and session",
@@ -249,7 +273,7 @@ const TOOLS: &[Tool] = &[
                       incident. Replaces the armed trap and ends this session first. The module \
                       gets this server's permissions. It restarts from the top after a probe \
                       restart or a pause, so keep its state small and rebuildable. Read the \
-                      si://guide resource's trap section first.",
+                      guide's trap section (read_docs) first.",
         schema: || {
             json!({
                 "type": "object",
@@ -487,6 +511,15 @@ fn address(v: &Value) -> Result<u32, String> {
     }
 }
 
+fn read_docs(args: &Value) -> ToolResult {
+    match args.get("topic").and_then(Value::as_str) {
+        None => Ok(json!({ "guide": GUIDE, "api.d.ts": API })),
+        Some("guide") => Ok(json!({ "guide": GUIDE })),
+        Some("api") => Ok(json!({ "api.d.ts": API })),
+        Some(t) => Err(format!("topic {t}: guide or api")),
+    }
+}
+
 fn outcome_name(o: Outcome) -> &'static str {
     match o {
         Outcome::Ok => "ok",
@@ -611,6 +644,7 @@ impl Device {
     pub fn call(&mut self, name: &str, args: &Value, cancel: &Cancel) -> ToolResult {
         let mut notes = Vec::new();
         let result = match name {
+            "read_docs" => read_docs(args),
             "device_info" => self.device_info(),
             "eval" => self.eval(args, &mut notes),
             "run_script" => self.run_script(args, &mut notes),

@@ -333,6 +333,7 @@ fn handshake_lists_and_errors() {
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "nope"}),
             call(4, "nope", json!({})),
+            call(9, "read_docs", json!({"topic": "api"})),
             json!({"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "si://guide"}}),
             json!({"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "si://x"}}),
             json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
@@ -351,6 +352,7 @@ fn handshake_lists_and_errors() {
     let hint = |name: &str, key: &str| {
         tools.iter().find(|t| t["name"] == name).unwrap()["annotations"][key].clone()
     };
+    assert_eq!(hint("read_docs", "readOnlyHint"), true);
     assert_eq!(hint("halt", "destructiveHint"), false);
     assert_eq!(hint("reset", "destructiveHint"), true);
     assert_eq!(hint("delete_incident", "idempotentHint"), true);
@@ -380,7 +382,16 @@ fn handshake_lists_and_errors() {
             .len(),
         2
     );
-    assert_eq!(replies.len(), 9); // nothing for the notification
+    let (docs, is_error) = tool_json(&replies, 9);
+    assert!(
+        !is_error
+            && docs["api.d.ts"]
+                .as_str()
+                .unwrap()
+                .contains("declare namespace target")
+    );
+    assert!(docs.get("guide").is_none());
+    assert_eq!(replies.len(), 10); // nothing for the notification
     assert_eq!(device.lock().unwrap().connects, 0); // nothing needed the device
 }
 

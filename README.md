@@ -135,7 +135,8 @@ claude mcp add soul-injector -- sidp-agent mcp --port /dev/ttyACM0 \
 
 Observing, halting and resuming are always allowed; writes, flash and reset
 need the flags, and the device enforces them. The agent reads `si://guide`
-and `si://api.d.ts` (`src/mcp/guide.md`, `src/mcp/api.d.ts`) and calls the
+and `si://api.d.ts` (`src/mcp/guide.md`, `src/mcp/api.d.ts`), as resources or
+through the `read_docs` tool for clients that don't let it read resources, and calls the
 tools in `src/mcp/tools.rs`. Eval scripts are compiled with
 `sidp_qjsc::compile_eval`, a global script with top-level await.
 

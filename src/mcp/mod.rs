@@ -31,12 +31,11 @@ const RESOURCE_NOT_FOUND: i64 = -32002;
 /// How often an idle worker drains the device's notices.
 const IDLE_POLL: Duration = Duration::from_millis(200);
 
-const GUIDE: &str = include_str!("guide.md");
-const API: &str = include_str!("api.d.ts");
+use tools::{API, GUIDE};
 
 const INSTRUCTIONS: &str = "Drives a Cortex-M target through a Soul Injector debug probe by running \
-JavaScript on the probe. Read the resources si://guide and si://api.d.ts before the first script. \
-Use eval for quick looks and actions, run_script to install watches and long-lived code, and \
+JavaScript on the probe. Read the guide and the script API before the first script: the read_docs \
+tool, or the resources si://guide and si://api.d.ts. Use eval for quick looks and actions, run_script to install watches and long-lived code, and \
 wait_event to see what the target and your scripts report.";
 
 /// The request the worker is on, so a cancellation can reach it.
