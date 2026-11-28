@@ -62,6 +62,9 @@ pub const STATUS_NEEDS_CORTEX_M: i32 = 42;
 /// Status of AGENT_OPEN, job pushes and (for an exclusive trap) runs while a trap is armed.
 pub const STATUS_TRAP_ARMED: i32 = 43;
 
+/// DFSR VCATCH: the core stopped at an exception vector it was set to catch.
+const DFSR_VCATCH: u32 = 1 << 3;
+
 /// TrapConfig.throttle_hold_ms that holds a throttled target until something resumes it.
 pub const THROTTLE_HOLD_FOREVER: u32 = u32::MAX;
 
@@ -509,9 +512,13 @@ impl Capture {
         for (i, w) in frame.iter_mut().enumerate() {
             *w = u32_at(&stack.data, i * 4).ok()?;
         }
-        // A frame's xPSR always has the Thumb bit. Without it the stack
-        // wasn't read at the frame (the handler had already pushed more).
-        (frame[7] & (1 << 24) != 0).then_some(frame)
+        // A frame's xPSR has the Thumb bit, unless the fault was running
+        // without it (UsageFault INVSTATE). Without it, and not caught at the
+        // vector, the stack wasn't read at the frame: the handler had pushed
+        // more. Caught at the vector (DFSR VCATCH), nothing ran after the frame.
+        let thumb = frame[7] & (1 << 24) != 0;
+        let at_vector = self.dfsr & DFSR_VCATCH != 0;
+        (thumb || at_vector).then_some(frame)
     }
 
     /// Words on the stack that point into a function with the Thumb bit set,
@@ -525,8 +532,9 @@ impl Capture {
         };
         let skip = match (self.exception_frame(), self.reg(14)) {
             // EXC_RETURN bit 4 clear: the frame has the FP registers too.
-            (Some(_), Some(lr)) if lr & 0x10 == 0 => 26,
-            (Some(_), _) => 8,
+            // Stacked xPSR bit 9: a word of padding after it, for 8-byte alignment.
+            (Some(frame), Some(lr)) if lr & 0x10 == 0 => 26 + usize::from(frame[7] & (1 << 9) != 0),
+            (Some(frame), _) => 8 + usize::from(frame[7] & (1 << 9) != 0),
             _ => 0,
         };
         stack
@@ -1019,6 +1027,36 @@ mod tests {
         assert!(c.exception_frame().is_none());
         assert_eq!(c.stack_code(&syms).len(), 3);
         assert!(c.to_json(Some(&syms)).get("stacked").is_none());
+    }
+
+    #[test]
+    fn frames_without_the_thumb_bit_and_with_padding() {
+        let syms = symbols(&[(0x0800_0100, 0x40, "f", false)]);
+        let capture = |xpsr: u32, dfsr: u32, extra: &[u32]| {
+            let mut words = vec![0u32, 0, 0, 0, 0, 0x0800_0111, 0x0800_0110, xpsr];
+            words.extend(extra);
+            Capture {
+                regs: [(14u8, Some(0xFFFF_FFF9)), (16, Some(6))]
+                    .into_iter()
+                    .collect(),
+                mem: vec![MemRange {
+                    stack: true,
+                    addr: 0x2000_0fc0,
+                    requested: 256,
+                    data: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                }],
+                dfsr,
+                ..Default::default()
+            }
+        };
+        // UsageFault INVSTATE: no Thumb bit stacked; caught at the vector it is the frame
+        assert!(capture(0, DFSR_VCATCH, &[]).exception_frame().is_some());
+        assert!(capture(0, 0, &[]).exception_frame().is_none());
+        // xPSR bit 9: one word of padding follows the frame, not a return address
+        let padded = capture(0x0100_0200, 0, &[0x0800_0121, 0x0800_0131]);
+        let code = padded.stack_code(&syms);
+        assert_eq!(code.len(), 1);
+        assert_eq!(code[0].1, 0x0800_0131);
     }
 
     #[test]
