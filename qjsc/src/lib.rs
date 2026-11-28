@@ -145,10 +145,14 @@ pub fn compile_eval_container(source: &str, name: &str, strip: Strip) -> Result<
     compile_eval(source, name, strip).map(|bc| container(&bc))
 }
 
-/// Whether `data` is a bytecode container rather than JavaScript source.
+/// Whether `data` is a bytecode container the device takes, as the firmware
+/// checks it: this format, reserved bytes zero, some bytecode, the length
+/// the header says.
 pub fn is_container(data: &[u8]) -> bool {
-    data.len() >= HEADER_LEN
+    data.len() > HEADER_LEN
         && &data[..4] == MAGIC
+        && data[4] == FORMAT
+        && data[5..8] == [0, 0, 0]
         && u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize
             == data.len() - HEADER_LEN
 }
@@ -233,6 +237,15 @@ mod tests {
     fn container_header() {
         let blob = container(&[29, 1, 2]);
         assert_eq!(&blob[..12], b"QJBC\x01\x00\x00\x00\x03\x00\x00\x00");
+        assert!(is_container(&blob));
         assert!(!is_container(&blob[..14]));
+        // As the firmware refuses them: another format, reserved bytes set, no bytecode
+        let mut other = blob.clone();
+        other[4] = 2;
+        assert!(!is_container(&other));
+        let mut reserved = blob.clone();
+        reserved[6] = 1;
+        assert!(!is_container(&reserved));
+        assert!(!is_container(&container(&[])));
     }
 }

@@ -40,6 +40,11 @@ pub fn load(path: &Path, asset: Option<&str>, strip: Strip) -> Result<Script, Sc
     let container = if sidp_qjsc::is_container(&data) {
         check_container(&data, file_name)?;
         data
+    } else if data.starts_with(sidp_qjsc::MAGIC) {
+        return Err(ScriptError(format!(
+            "{file_name}: a bytecode container of another format or a damaged one; \
+             compile the .js instead"
+        )));
     } else {
         let source = std::str::from_utf8(&data)
             .map_err(|_| ScriptError(format!("{file_name}: not UTF-8 JavaScript")))?;
@@ -167,6 +172,15 @@ mod tests {
         let path = temp_file("old.qbc", &blob);
         let err = load(&path, None, Strip::None).err().unwrap();
         assert!(err.0.contains("different QuickJS-NG"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_container_of_another_format() {
+        let mut blob = sidp_qjsc::compile_container("", "a.js", Strip::None).unwrap();
+        blob[4] = 2;
+        let path = temp_file("future.qbc", &blob);
+        let err = load(&path, None, Strip::None).err().unwrap();
+        assert!(err.0.contains("another format"), "{err}");
     }
 
     #[test]
