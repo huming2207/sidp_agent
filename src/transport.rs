@@ -225,9 +225,11 @@ impl Drop for UsbCdc {
 pub const WEBSOCKET_PORT: u16 = 80;
 /// Time allowed for the WebSocket opening handshake and the closing message.
 const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the device may take to accept a connection, or to clean up the
-/// target after one (it retries cleanup for up to 3 s).
+/// How long the device may take to answer "open" or "close".
 const WEBSOCKET_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long connect() waits for a device cleaning up after its last user:
+/// a target that doesn't halt gets 6 tries of a 3 s halt, 0.5 s apart.
+const WEBSOCKET_CLEANUP_WAIT: Duration = Duration::from_secs(25);
 
 /// Messages read past a receive's deadline, so a frame queued behind pings
 /// or a bad frame isn't left for the next poll.
@@ -286,7 +288,7 @@ impl WebSocket {
     /// desktop app.
     /// While the device cleans up after its last user, this waits for it.
     pub fn connect(address: &str, device_id: &str) -> io::Result<Self> {
-        let deadline = Instant::now() + WEBSOCKET_SESSION_TIMEOUT;
+        let deadline = Instant::now() + WEBSOCKET_CLEANUP_WAIT;
         loop {
             match Self::try_connect(address, device_id) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
