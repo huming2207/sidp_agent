@@ -33,6 +33,28 @@ jobs:
       - run: cargo test --locked
       - run: cargo doc --locked --no-deps
 
+  desktop:
+    # A workspace of its own (desktop/Cargo.lock): the jobs above don't build it
+    name: Desktop app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install stable Rust and GPUI's libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libfreetype-dev libfontconfig-dev
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - run: cargo fmt --all -- --check
+        working-directory: desktop
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: desktop
+      - run: cargo test --locked
+        working-directory: desktop
+
   e2e:
     name: GDB to C++ SIDP session
     runs-on: ubuntu-latest
