@@ -93,7 +93,13 @@ impl Connection {
             Some(password) => password.clone(),
             None => match std::env::var("SIDP_PASSWORD") {
                 Ok(password) => password,
-                Err(_) => read_line("Device password (shown as typed): ")?,
+                // Set, so would_ask_password() said there'd be no question
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err("SIDP_PASSWORD is not valid UTF-8".into());
+                }
+                Err(std::env::VarError::NotPresent) => {
+                    read_line("Device password (shown as typed): ")?
+                }
             },
         };
         let ws = if id.is_empty() {
