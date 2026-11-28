@@ -112,6 +112,11 @@ impl DataFrame {
         let seq = u32_at(payload, 0);
         let t_us = u64::from_le_bytes(payload[4..12].try_into().unwrap());
         let run_count = usize::from(u16_at(payload, 12));
+        // Each run takes RUN_HEADER bytes at least: a count past that is a bad
+        // frame, not a reason to reserve megabytes
+        if run_count > (payload.len() - DATA_HEADER) / RUN_HEADER {
+            return Err(invalid("short POWER_DATA frame"));
+        }
 
         let mut runs = Vec::with_capacity(run_count);
         let mut at = DATA_HEADER;
@@ -147,11 +152,17 @@ impl DataFrame {
                 .collect();
             at += count * RAW_SAMPLE;
 
+            let (Some(t_first_us), Some(t_last_us)) = (
+                t_us.checked_add(u64::from(t_first)),
+                t_us.checked_add(u64::from(t_last)),
+            ) else {
+                return Err(invalid("POWER_DATA time out of range"));
+            };
             runs.push(Run {
                 range,
                 settling,
-                t_first_us: t_us + u64::from(t_first),
-                t_last_us: t_us + u64::from(t_last),
+                t_first_us,
+                t_last_us,
                 samples,
             });
         }
@@ -287,10 +298,12 @@ impl Converter {
             chain_ohm[index] = f64::from(range.chain_ohm);
             seen[index] = true;
         }
+        let positive = |v: f64| v.is_finite() && v > 0.0; // NaN compares false either way
         if seen.contains(&false)
-            || shunt_ohm.iter().any(|ohm| *ohm <= 0.0)
-            || info.shunt_lsb_v <= 0.0
-            || info.bus_lsb_v <= 0.0
+            || !shunt_ohm.iter().all(|ohm| positive(*ohm))
+            || !chain_ohm.iter().all(|ohm| ohm.is_finite() && *ohm >= 0.0)
+            || !positive(f64::from(info.shunt_lsb_v))
+            || !positive(f64::from(info.bus_lsb_v))
         {
             return Err(invalid("incomplete POWER_INFO"));
         }
@@ -475,5 +488,29 @@ mod tests {
         assert!(DataFrame::parse(&payload).is_ok());
         payload.push(0);
         assert!(DataFrame::parse(&payload).is_err(), "trailing byte");
+        payload.pop();
+
+        let mut late = payload.clone();
+        late[4..12].copy_from_slice(&u64::MAX.to_le_bytes()); // t_us + t_last overflows
+        late[28] = 1; // t_last 1 (t_first 0)
+        assert!(DataFrame::parse(&late).is_err(), "time past u64");
+
+        let mut many = vec![0u8; 16];
+        many[12..14].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(DataFrame::parse(&many).is_err(), "65535 runs in no bytes");
+    }
+
+    #[test]
+    fn refuses_power_info_with_nan_or_negative_values() {
+        let mut bad = info();
+        bad.shunt_lsb_v = f32::NAN;
+        assert!(Converter::new(&bad, Zero::default(), &start()).is_err());
+        let mut bad = info();
+        bad.ranges[1].shunt_ohm = f32::NAN;
+        assert!(Converter::new(&bad, Zero::default(), &start()).is_err());
+        let mut bad = info();
+        bad.ranges[2].chain_ohm = -1.0;
+        assert!(Converter::new(&bad, Zero::default(), &start()).is_err());
+        assert!(Converter::new(&info(), Zero::default(), &start()).is_ok());
     }
 }
