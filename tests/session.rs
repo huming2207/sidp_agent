@@ -499,3 +499,36 @@ fn a_login_reply_of_the_wrong_kind_is_refused() {
     assert!(session.login("secret").is_err());
     assert!(wire.borrow().closed);
 }
+
+#[test]
+fn a_zero_measurement_ends_when_the_profiler_stops_by_itself() {
+    let (mut session, wire) = setup(15);
+    let stopped = power::Stopped {
+        reason: power::StopReason::StopNoSupply as i32,
+        samples: 0,
+        dropped_frames: 0,
+    };
+    wire.borrow_mut().incoming.extend([
+        response(
+            power::POWER_START,
+            2,
+            &power::StartResponse::default().encode_to_vec(),
+        ),
+        Frame {
+            kind: EVENT,
+            opcode: power::POWER_STOPPED,
+            id: 0,
+            payload: stopped.encode_to_vec(),
+        },
+    ]);
+    let started = std::time::Instant::now();
+    let e = session
+        .power_measure_zero(
+            &power::PowerInfo::default(),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("no supply"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(1)); // not the 5 s it asked for
+}
