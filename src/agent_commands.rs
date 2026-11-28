@@ -305,10 +305,17 @@ impl TrapOptions {
     }
 }
 
-fn open_plain(connection: &Connection) -> Result<DeviceSession, Box<dyn Error>> {
+/// For sending a trap's bytecode: the device must run this QuickJS-NG.
+fn open_for_scripts(connection: &Connection) -> Result<DeviceSession, Box<dyn Error>> {
     let mut session = connection.open()?;
     script::check_device(&session.device_info()?, false)?;
     Ok(session)
+}
+
+/// Trap status, disarm and incidents send no bytecode: any QuickJS-NG will
+/// do, so a mismatch doesn't keep them from a trap that was armed earlier.
+fn open_plain(connection: &Connection) -> Result<DeviceSession, Box<dyn Error>> {
+    connection.open()
 }
 
 /// Arms `file` as the device's trap.
@@ -319,7 +326,7 @@ pub fn trap_arm(connection: &Connection, options: &TrapOptions, file: &Path) -> 
         .and_then(|n| n.to_str())
         .unwrap_or("trap.js");
     let blob = sidp_qjsc::compile_container(&source, name, script::Strip::None)?;
-    let mut session = open_plain(connection)?;
+    let mut session = open_for_scripts(connection)?;
     let status = session.trap_arm(options.config(), &blob, Duration::from_secs(5))?;
     if status.config.is_none() {
         let first = status.first_result.unwrap_or_default();
