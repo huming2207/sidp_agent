@@ -349,17 +349,33 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
+/// (destructive, idempotent) for a tool that isn't read-only. Unset,
+/// destructiveHint means true: halting is not, resetting or forgetting a trap is.
+fn hints(name: &str) -> (bool, bool) {
+    match name {
+        "halt" | "resume" | "stop_script" | "close_session" => (false, true),
+        "disarm_trap" | "delete_incident" => (true, true),
+        _ => (true, false), // eval, run_script, reset, arm_trap
+    }
+}
+
 /// The tools, as tools/list returns them.
 pub fn list() -> Value {
     TOOLS
         .iter()
         .map(|t| {
+            let mut annotations = json!({ "readOnlyHint": t.read_only, "openWorldHint": false });
+            if !t.read_only {
+                let (destructive, idempotent) = hints(t.name);
+                annotations["destructiveHint"] = destructive.into();
+                annotations["idempotentHint"] = idempotent.into();
+            }
             json!({
                 "name": t.name,
                 "title": t.title,
                 "description": t.description,
                 "inputSchema": (t.schema)(),
-                "annotations": { "readOnlyHint": t.read_only, "openWorldHint": false },
+                "annotations": annotations,
             })
         })
         .collect()

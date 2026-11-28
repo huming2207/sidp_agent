@@ -348,6 +348,13 @@ fn handshake_lists_and_errors() {
         .unwrap()
         .clone();
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
+    let hint = |name: &str, key: &str| {
+        tools.iter().find(|t| t["name"] == name).unwrap()["annotations"][key].clone()
+    };
+    assert_eq!(hint("halt", "destructiveHint"), false);
+    assert_eq!(hint("reset", "destructiveHint"), true);
+    assert_eq!(hint("delete_incident", "idempotentHint"), true);
+    assert_eq!(hint("read_memory", "destructiveHint"), Value::Null); // read-only
     for name in [
         "eval",
         "run_script",
