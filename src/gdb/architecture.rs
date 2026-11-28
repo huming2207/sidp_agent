@@ -13,8 +13,16 @@ impl Arch for CortexM {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RegisterId(pub usize);
 impl RegId for RegisterId {
+    /// With its size, so that a register the device can't read is sent as
+    /// "xx" bytes: gdbstub treats an empty read of a sizeless one as fatal.
+    /// The numbers are those mapping.rs gives GDB; 16-24 are unused.
     fn from_raw_id(id: usize) -> Option<(Self, Option<NonZeroUsize>)> {
-        (id <= 48).then_some((Self(id), None))
+        let bytes = match id {
+            0..=15 | 25..=31 | 48 => 4, // core and system registers, fpscr
+            32..=47 => 8,               // d0-d15
+            _ => return None,
+        };
+        Some((Self(id), NonZeroUsize::new(bytes)))
     }
 }
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -36,5 +44,28 @@ impl gdbstub::arch::Registers for Registers {
         // Exact negotiated length is validated by the adapter before any write.
         self.0 = bytes.iter().copied().map(Some).collect();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registers_have_their_sizes() {
+        let size = |id| {
+            RegisterId::from_raw_id(id)
+                .and_then(|(_, s)| s)
+                .map(NonZeroUsize::get)
+        };
+        assert_eq!(size(0), Some(4));
+        assert_eq!(size(15), Some(4));
+        assert_eq!(size(25), Some(4)); // xpsr
+        assert_eq!(size(31), Some(4)); // control
+        assert_eq!(size(32), Some(8)); // d0
+        assert_eq!(size(47), Some(8));
+        assert_eq!(size(48), Some(4)); // fpscr
+        assert!(RegisterId::from_raw_id(16).is_none()); // unused numbers
+        assert!(RegisterId::from_raw_id(49).is_none());
     }
 }
