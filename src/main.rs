@@ -242,7 +242,7 @@ enum NetworkCommand {
         #[command(flatten)]
         connection: Connection,
     },
-    /// Store WiFi and server settings over USB; the device uses them after a restart.
+    /// Store WiFi and server settings; the device uses them after a restart.
     Set {
         #[command(flatten)]
         connection: Connection,
@@ -268,7 +268,7 @@ enum NetworkCommand {
         #[arg(long)]
         keep_password: bool,
     },
-    /// Turn networking off over USB; the stored settings are kept.
+    /// Turn networking off; the stored settings are kept.
     Off {
         #[command(flatten)]
         connection: Connection,

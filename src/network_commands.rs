@@ -14,20 +14,19 @@ pub fn show(connection: &Connection) -> CommandResult {
     let mut session = connection.open()?;
     let config = session.net_config_get()?;
     let status = session.net_status()?;
-    println!("Networking: {}", if config.enabled { "on" } else { "off" });
-    if !status.device_id.is_empty() {
-        println!("Device ID:  {}", status.device_id);
-    }
-    println!("WiFi:       {}", empty_as_none(&config.wifi_ssid));
+    let stored = |yes: bool| if yes { "stored" } else { "none" };
     println!(
-        "Password:   {}",
-        if config.has_wifi_password {
-            "stored"
-        } else {
-            "none"
-        }
+        "Networking:      {}",
+        if config.enabled { "on" } else { "off" }
     );
-    println!("Server:     {}", empty_as_none(&config.server_url));
+    if !status.device_id.is_empty() {
+        println!("Device ID:       {}", status.device_id);
+    }
+    println!("WiFi:            {}", empty_as_none(&config.wifi_ssid));
+    println!("WiFi password:   {}", stored(config.has_wifi_password));
+    // Needed to use the device over the network
+    println!("Device password: {}", stored(config.has_password));
+    println!("Server:          {}", empty_as_none(&config.server_url));
     let state = match status.state() {
         NetState::Off if config.enabled => "off until the Soul Injector restarts",
         NetState::Off => "off",
@@ -35,9 +34,9 @@ pub fn show(connection: &Connection) -> CommandResult {
         NetState::ServerConnecting => "on WiFi, connecting to the server",
         NetState::Connected => "connected to the server",
     };
-    println!("State:      {state}");
+    println!("State:           {state}");
     if !status.ip.is_empty() {
-        println!("Address:    {} ({} dBm)", status.ip, status.rssi);
+        println!("Address:         {} ({} dBm)", status.ip, status.rssi);
     }
     if status.wifi_reason != 0 {
         println!("Last WiFi disconnect reason: {}", status.wifi_reason);
