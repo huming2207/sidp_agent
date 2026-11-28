@@ -645,3 +645,51 @@ fn a_ctrl_c_while_halted_isnt_reported_after_the_next_continue() {
         "a stale SIGINT: {seen}"
     );
 }
+
+#[test]
+fn a_continue_that_passes_a_signal_runs_the_target() {
+    use std::io::{Read, Write};
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    let mut breakpoint = stopped(2, false);
+    breakpoint.payload[6] = 1;
+    let [attached, first_stop] = attach_frames(15);
+    let transport = Answering {
+        wire: wire.clone(),
+        replies: vec![
+            (1, vec![attached, first_stop]),
+            (0x20, vec![response(0x20, 0, &[]), breakpoint]),
+            (2, vec![response(2, 0, &[])]),
+        ],
+    };
+    let mut session = Session::new(transport, Duration::from_millis(20));
+    session.attach().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let gdb = std::thread::spawn(move || {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut read = |stream: &mut std::net::TcpStream| {
+            let mut buf = [0; 512];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                seen.extend(&buf[..n]);
+            }
+        };
+        // What GDB sends to continue after a fault it reported as SIGSEGV
+        stream.write_all(&gdb_packet("vCont;C0b")).unwrap();
+        read(&mut stream);
+        stream.write_all(b"+").unwrap();
+        stream.write_all(&gdb_packet("D")).unwrap();
+        read(&mut stream);
+        String::from_utf8_lossy(&seen).into_owned()
+    });
+    sidp_agent::gdb::serve(listener, session, false).unwrap();
+    let seen = gdb.join().unwrap();
+    assert!(seen.contains("S05") || seen.contains("T05"), "{seen}");
+    assert!(wire.borrow().sent.iter().any(|f| f.opcode == 0x20)); // RUN was sent
+}
