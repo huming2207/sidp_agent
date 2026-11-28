@@ -78,6 +78,10 @@ type EventSink = Box<dyn Fn(Event) + Send + Sync>;
 
 struct State {
     devices: Mutex<HashMap<String, Slot>>,
+    /// Held from a device's arrival or departure in `devices` until it is
+    /// announced, so the events come in the order the changes happened (a
+    /// device connecting again while its old connection ends).
+    announcing: Mutex<()>,
     next_id: AtomicU64,
     connections: AtomicUsize,
     events: EventSink,
@@ -117,6 +121,7 @@ impl Listener {
         let address = listener.local_addr()?;
         let state = Arc::new(State {
             devices: Mutex::new(HashMap::new()),
+            announcing: Mutex::new(()),
             next_id: AtomicU64::new(1),
             connections: AtomicUsize::new(0),
             events: Box::new(events),
@@ -277,6 +282,7 @@ fn serve_device(
         .get_mut()
         .read
         .set_read_timeout(Some(DEVICE_SILENCE))?;
+    let announcing = state.announcing.lock().unwrap();
     let replaced = state.devices.lock().unwrap().insert(
         id.clone(),
         Slot {
@@ -298,6 +304,7 @@ fn serve_device(
         id: id.clone(),
         peer,
     });
+    drop(announcing);
 
     while let Ok(message) = socket.read() {
         let (opcode, data) = match &message {
@@ -347,6 +354,7 @@ fn serve_device(
     }
 
     writer.shutdown();
+    let announcing = state.announcing.lock().unwrap();
     let mut devices = state.devices.lock().unwrap();
     if devices.get(&id).is_some_and(|s| s.connection == connection) {
         let user = devices.remove(&id).and_then(|s| s.user);
@@ -356,6 +364,7 @@ fn serve_device(
         }
         (state.events)(Event::Disconnected { id });
     }
+    drop(announcing);
     Ok(())
 }
 
