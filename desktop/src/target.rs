@@ -237,6 +237,7 @@ pub fn build_job(profile: &Profile) -> Result<BuiltJob, String> {
         post_program: post_program.as_deref(),
         images: &hashes,
         script: None,
+        run_end: compile::RunEnds::default(),
     };
     let compiled = compile::compile(&sources).map_err(|e| e.to_string())?;
     Ok(BuiltJob {
@@ -323,6 +324,7 @@ mod tests {
             post_program: Some(&read("post_prog.yaml")),
             images: &hashes,
             script: None,
+            run_end: compile::RunEnds::default(),
         })
         .unwrap();
         assert_eq!(job.bytes, expected.job.encode_to_vec());

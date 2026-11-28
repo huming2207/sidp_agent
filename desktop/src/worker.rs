@@ -455,9 +455,11 @@ fn start_debug_power(
     }
 }
 
+/// The profile's "program on plug-in": the detect input falling, as the
+/// adaptor's button and harnesses pull it (the old AUTO_ON_DETECT's value).
 fn trigger(auto: bool) -> Trigger {
     if auto {
-        Trigger::AutoOnDetect
+        Trigger::DetectFalling
     } else {
         Trigger::Manual
     }
