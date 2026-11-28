@@ -50,7 +50,7 @@ pub fn serve<T: Transport>(
     };
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1)))?;
+    stream.set_read_timeout(Some(RUN_READ_WAIT))?;
     let mut reader = stream.try_clone()?;
     let buffered = Buffered {
         stream,
@@ -59,7 +59,15 @@ pub fn serve<T: Transport>(
     let mut machine = GdbStub::new(buffered).run_state_machine(&mut target)?;
     let mut input = VecDeque::new();
     let mut polled = Instant::now();
+    let mut waiting_idle = false;
     loop {
+        // A read returns as soon as GDB sends, so the wait bounds only how
+        // often an idle loop wakes; running, it bounds how late a stop is seen
+        let idle = matches!(machine, Machine::Idle(_));
+        if idle != waiting_idle {
+            reader.set_read_timeout(Some(if idle { IDLE_READ_WAIT } else { RUN_READ_WAIT }))?;
+            waiting_idle = idle;
+        }
         if matches!(machine, Machine::Idle(_)) {
             // Halted: GDB's packets come first, so wait on its socket (in
             // next_byte) and drain whatever the device already sent. While the
@@ -115,6 +123,10 @@ pub fn serve<T: Transport>(
         };
     }
 }
+/// How long one read of GDB's socket waits: halted, and while the target runs.
+const IDLE_READ_WAIT: Duration = Duration::from_millis(20);
+const RUN_READ_WAIT: Duration = Duration::from_millis(1);
+
 /// SIDP stop reason of a halt request.
 const HALT_REQUEST: u8 = 4;
 
