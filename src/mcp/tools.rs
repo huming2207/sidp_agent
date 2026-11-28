@@ -47,6 +47,7 @@ const MAX_EVENT_WAIT_MS: u64 = 50_000;
 const MAX_EVENTS: usize = 64;
 const EVENT_RECHECK: Duration = Duration::from_millis(500);
 const EVENT_POLL: Duration = Duration::from_millis(50);
+const CATCH_UP_READS: u32 = 16; // EVENT_READs past the deadline: more than the probe keeps
 const MAX_READ: u32 = 4096;
 const READ_CHUNK: u32 = 1024; // 2 hex digits a byte in one eval value
 
@@ -894,6 +895,7 @@ impl Device {
         let mut events = Vec::new();
         let mut missed = 0u32;
         let (mut dropped, mut newest);
+        let mut reads = 0;
         loop {
             let mut next_read = Instant::now() + EVENT_RECHECK;
             loop {
@@ -922,6 +924,15 @@ impl Device {
                 }
                 if events.len() >= MAX_EVENTS || last >= newest {
                     break;
+                }
+                // Events the filter skips can come in as fast as they are read:
+                // past the deadline, stop once the ones already there are read
+                reads += 1;
+                if cancel.requested() {
+                    return Err("cancelled".into());
+                }
+                if reads >= CATCH_UP_READS && Instant::now() >= deadline {
+                    break; // next_after_seq says how far it got
                 }
             }
             if !events.is_empty() || Instant::now() >= deadline || events.len() >= MAX_EVENTS {

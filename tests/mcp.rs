@@ -43,6 +43,7 @@ struct Device {
     incidents: Vec<(u32, Vec<u8>)>,
     status: i32,
     session_gone: bool, // the probe ended the session: AGENT_CLOSE says NO_SESSION
+    flood: bool,        // each EVENT_READ finds 16 more console events: more than it returns
     js_version: Option<String>, // the probe's QuickJS, when not ours
 }
 
@@ -124,6 +125,13 @@ impl Device {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
                 let after = EventReadRequest::decode(p).unwrap().after_seq;
+                if self.flood {
+                    let from = self.events.last().map_or(0, |e| e.seq);
+                    for seq in from + 1..=from + 16 {
+                        self.events
+                            .push(event(seq, "console", r#"{"level":"log","text":"x"}"#, 0));
+                    }
+                }
                 let newest = self.events.last().map_or(0, |e| e.seq);
                 EventReadResponse {
                     events: self
@@ -662,6 +670,48 @@ fn wait_event_reads_after_the_cursor_and_reports_gaps() {
         v["notes"][0].as_str().unwrap().contains("renumbered"),
         "{v}"
     );
+}
+
+#[test]
+fn a_filtered_wait_reads_what_is_there_but_stops_at_a_flood() {
+    let device = Arc::new(Mutex::new(Device::default()));
+    device.lock().unwrap().events = (1..=20)
+        .map(|seq| event(seq, "console", r#"{"level":"log","text":"x"}"#, 0))
+        .chain([event(21, "watch", r#"{"watch":1}"#, 0)])
+        .collect();
+    let replies = serve(
+        &device,
+        &[
+            init(),
+            call(
+                1,
+                "wait_event",
+                json!({"after_seq": 0, "timeout_ms": 0, "kinds": ["watch"]}),
+            ),
+        ],
+    );
+    let (v, _) = tool_json(&replies, 1);
+    assert_eq!(v["events"][0]["seq"], 21); // past 20 skipped ones, in three reads
+
+    // Skipped events that never stop coming: it ends anyway
+    let device = Arc::new(Mutex::new(Device {
+        flood: true,
+        ..Default::default()
+    }));
+    let replies = serve(
+        &device,
+        &[
+            init(),
+            call(
+                1,
+                "wait_event",
+                json!({"after_seq": 0, "timeout_ms": 0, "kinds": ["watch"]}),
+            ),
+        ],
+    );
+    let (v, err) = tool_json(&replies, 1);
+    assert!(!err && v["events"] == json!([]), "{v}");
+    assert_eq!(v["next_after_seq"], 16 * 8);
 }
 
 #[test]
