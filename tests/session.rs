@@ -444,3 +444,58 @@ fn a_capture_replaced_while_read_is_refused() {
     let e = session.capture_read(3).unwrap_err();
     assert!(e.to_string().contains("replaced"), "{e}");
 }
+
+fn login_reply(id: u32, payload: sidp_agent::login::messages::Sec2Payload) -> Frame {
+    let data = sidp_agent::login::messages::SessionData {
+        sec_ver: 2,
+        sec2: Some(payload),
+    };
+    response(sidp_agent::manage::LOGIN, id, &data.encode_to_vec())
+}
+
+fn challenge() -> sidp_agent::login::messages::Sec2Payload {
+    sidp_agent::login::messages::Sec2Payload {
+        msg: 1,
+        sr0: Some(sidp_agent::login::messages::Response0 {
+            status: 0,
+            device_pubkey: vec![5; 384],
+            device_salt: vec![1; 16],
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_device_that_cannot_prove_the_password_is_disconnected() {
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    wire.borrow_mut().incoming.extend([
+        login_reply(1, challenge()),
+        login_reply(
+            2,
+            sidp_agent::login::messages::Sec2Payload {
+                msg: 3,
+                sr1: Some(sidp_agent::login::messages::Response1 {
+                    status: 0,
+                    device_proof: vec![0; 64],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let mut session = Session::new(Script(wire.clone()), Duration::from_millis(20));
+    let e = session.login("secret").unwrap_err();
+    assert!(e.to_string().contains("could not prove"), "{e}");
+    assert!(wire.borrow().closed);
+}
+
+#[test]
+fn a_login_reply_of_the_wrong_kind_is_refused() {
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    let mut wrong = challenge();
+    wrong.msg = 3; // response 1 where response 0 belongs
+    wire.borrow_mut().incoming.push_back(login_reply(1, wrong));
+    let mut session = Session::new(Script(wire.clone()), Duration::from_millis(20));
+    assert!(session.login("secret").is_err());
+    assert!(wire.borrow().closed);
+}

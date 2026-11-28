@@ -137,7 +137,7 @@ impl<T: Transport> Session<T> {
             }),
             ..Default::default()
         };
-        let reply = self.login_step(start)?;
+        let reply = self.login_step(start, 1)?;
         let Some(challenge) = reply.sr0.filter(|r| r.status == 0) else {
             return self.wire_error(invalid("malformed login response"));
         };
@@ -154,16 +154,22 @@ impl<T: Transport> Session<T> {
             }),
             ..Default::default()
         };
-        let reply = self.login_step(finish)?;
+        let reply = self.login_step(finish, 3)?;
         match reply.sr1 {
             Some(answer) if answer.status == 0 && answer.device_proof == device_proof => Ok(()),
-            _ => Err(Error::State(
-                "the Soul Injector could not prove it knows the password; it may not be yours",
-            )),
+            _ => {
+                // Not a device that knows the password: nothing more goes to it
+                self.close();
+                Err(Error::State(
+                    "the Soul Injector could not prove it knows the password; it may not be yours",
+                ))
+            }
         }
     }
 
-    fn login_step(&mut self, payload: Sec2Payload) -> Result<Sec2Payload> {
+    /// One login round trip; `answer` is the reply's message type
+    /// (protocomm security 2: response 0 is 1, response 1 is 3).
+    fn login_step(&mut self, payload: Sec2Payload, answer: i32) -> Result<Sec2Payload> {
         let request = SessionData {
             sec_ver: 2,
             sec2: Some(payload),
@@ -171,8 +177,8 @@ impl<T: Transport> Session<T> {
         let reply = self.request(LOGIN, request.encode_to_vec())?;
         let reply: SessionData = self.decode_response(&reply)?;
         match reply.sec2 {
-            Some(payload) => Ok(payload),
-            None => self.wire_error(invalid("malformed login response")),
+            Some(payload) if reply.sec_ver == 2 && payload.msg == answer => Ok(payload),
+            _ => self.wire_error(invalid("malformed login response")),
         }
     }
 }
