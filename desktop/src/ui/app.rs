@@ -457,7 +457,7 @@ impl AppView {
             }
         });
         on_change(&self.target_input, |this, value, window, cx| {
-            this.edit_profile(window, cx, |p| p.target = non_empty_path(value));
+            this.edit_profile(window, cx, |p| p.set_target(non_empty_path(value)));
         });
         on_change(&self.elf_input, |this, value, window, cx| {
             this.edit_profile(window, cx, |p| p.elf = non_empty_path(value));
@@ -902,7 +902,7 @@ impl AppView {
         }
         // `set_value` emits no change event, so the profile is updated here.
         match field {
-            PathField::Target => self.edit_profile(window, cx, |p| p.target = Some(path)),
+            PathField::Target => self.edit_profile(window, cx, |p| p.set_target(Some(path))),
             PathField::Elf => self.edit_profile(window, cx, |p| p.elf = Some(path)),
             PathField::PreProgram => self.edit_profile(window, cx, |p| p.pre_program = Some(path)),
             PathField::PostProgram => {

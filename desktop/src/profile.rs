@@ -122,6 +122,16 @@ impl Profile {
         }
     }
 
+    /// Uses another target.yaml. The variant chosen from the old one goes: a
+    /// file with one variant hides the choice, so a stale name couldn't be
+    /// changed and every build failed with "no variant named".
+    pub fn set_target(&mut self, target: Option<PathBuf>) {
+        if target != self.target {
+            self.variant = None;
+        }
+        self.target = target;
+    }
+
     /// The folder relative paths and terminals start from: the ELF's or
     /// target.yaml's folder.
     pub fn project_dir(&self) -> Option<&Path> {
@@ -374,5 +384,16 @@ mod tests {
         state.remove_selected();
         assert_eq!(state.profiles.len(), 1);
         assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn another_target_forgets_the_variant() {
+        let mut p = Profile::named("t");
+        p.set_target(Some("/work/a.yaml".into()));
+        p.variant = Some("big".into());
+        p.set_target(Some("/work/a.yaml".into())); // the same file: kept
+        assert_eq!(p.variant.as_deref(), Some("big"));
+        p.set_target(Some("/work/b.yaml".into()));
+        assert_eq!(p.variant, None);
     }
 }
