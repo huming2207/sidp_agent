@@ -57,6 +57,9 @@ pub struct Connection {
     /// NTP server that gives the device its UTC clock.
     #[arg(long, default_value = ntp::DEFAULT_SERVER)]
     ntp_server: String,
+    /// Leave the device's clock as it is: no NTP query.
+    #[arg(long)]
+    no_ntp: bool,
     /// Device password, for ws:// ports; otherwise SIDP_PASSWORD, or asked for.
     #[arg(long)]
     password: Option<String>,
@@ -448,16 +451,26 @@ pub fn device_info(connection: &Connection) -> CommandResult {
 ///
 /// Without NTP, older firmware without SET_TIME, or a refused time, entries
 /// only lose their UTC times; a later command can still set the clock.
-fn set_device_time(session: &mut DeviceSession, connection: &Connection) {
+/// The time for the device's clock, asked for before the connection opens:
+/// with no NTP server reachable the query takes seconds.
+fn network_time(connection: &Connection) -> Option<ntp::NtpTime> {
+    if connection.no_ntp {
+        return None;
+    }
     let server = &connection.ntp_server;
-    let time = match ntp::query(server, NTP_TIMEOUT) {
-        Ok(time) => time,
+    match ntp::query(server, NTP_TIMEOUT) {
+        Ok(time) => Some(time),
         Err(error) => {
             eprintln!("warning: cannot get the time from {server}: {error}; device clock not set");
-            return;
+            None
         }
-    };
-    if let Err(error) = session.set_time(time.now_ms()) {
+    }
+}
+
+fn set_device_time(session: &mut DeviceSession, time: Option<ntp::NtpTime>) {
+    if let Some(time) = time
+        && let Err(error) = session.set_time(time.now_ms())
+    {
         eprintln!("warning: cannot set the device clock: {error}");
     }
 }
@@ -465,8 +478,9 @@ fn set_device_time(session: &mut DeviceSession, connection: &Connection) {
 /// `log pull`: appends new production log entries to `output` as JSON
 /// Lines, then marks them collected unless `no_ack`.
 pub fn log_pull(connection: &Connection, output: &Path, no_ack: bool) -> CommandResult {
+    let time = network_time(connection);
     let mut session = connection.open()?;
-    set_device_time(&mut session, connection);
+    set_device_time(&mut session, time);
     let info = session.device_info()?;
     let entries = manage::read_log(&mut session, info.log_acked_id)?;
     let Some(last) = entries.last() else {
@@ -532,8 +546,9 @@ fn push_built_job(session: &mut DeviceSession, job: &BuiltJob, trigger: Trigger)
 /// `job push`: compiles, uploads missing files and activates the job.
 pub fn job_push(connection: &Connection, source: &JobSource, trigger: Trigger) -> CommandResult {
     let job = build_job(source)?;
+    let time = network_time(connection);
     let mut session = connection.open()?;
-    set_device_time(&mut session, connection);
+    set_device_time(&mut session, time);
     push_built_job(&mut session, &job, trigger)?;
     println!(
         "Job '{}' active (sha256 {}), trigger {}",
@@ -546,8 +561,9 @@ pub fn job_push(connection: &Connection, source: &JobSource, trigger: Trigger) -
 
 /// `job run`.
 pub fn job_run(connection: &Connection, wait: bool) -> CommandResult {
+    let time = network_time(connection);
     let mut session = connection.open()?;
-    set_device_time(&mut session, connection);
+    set_device_time(&mut session, time);
     let run_id = session.job_run_once()?;
     println!("Run {run_id} started");
     if !wait {
@@ -577,8 +593,9 @@ pub fn program_target(
         // and the target programmed
         return Err("debugging needs a Cortex-M target; this job is for an ESP32".into());
     }
+    let time = network_time(connection);
     let mut session = connection.open()?;
-    set_device_time(&mut session, connection);
+    set_device_time(&mut session, time);
     push_built_job(&mut session, &job, Trigger::Manual)?;
     println!("Job '{}' active, programming", job.name);
     let run_id = session.job_run_once()?;
