@@ -301,6 +301,9 @@ fn read_image(spec: &str) -> Result<(String, Vec<u8>), Box<dyn Error>> {
         return Err(format!("--image name '{name}' is the device's job file").into());
     }
     let data = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    if data.is_empty() {
+        return Err(format!("--image {name}: {file} is empty").into());
+    }
     Ok((name.to_owned(), data))
 }
 
@@ -377,6 +380,18 @@ fn build_job(source: &JobSource) -> Result<BuiltJob, Box<dyn Error>> {
 /// `compile`: writes the job file without talking to a device.
 pub fn compile_job(source: &JobSource, output: &Path) -> CommandResult {
     let job = build_job(source)?;
+    // The script's container goes next to the job, under its asset name
+    let script = job
+        .script_network
+        .and(job.images.last())
+        .map(|(asset, container)| (output.with_file_name(asset), container));
+    if script.as_ref().is_some_and(|(path, _)| path == output) {
+        return Err(format!(
+            "--output {} is the script's own file name; name the job file otherwise",
+            output.display()
+        )
+        .into());
+    }
     std::fs::write(output, &job.bytes)?;
     println!(
         "Wrote {} ({} bytes, sha256 {})",
@@ -384,10 +399,7 @@ pub fn compile_job(source: &JobSource, output: &Path) -> CommandResult {
         job.bytes.len(),
         hex(&manage::sha256(&job.bytes))
     );
-    if job.script_network.is_some()
-        && let Some((asset, container)) = job.images.last()
-    {
-        let path = output.with_file_name(asset);
+    if let Some((path, container)) = script {
         std::fs::write(&path, container)?;
         println!(
             "Wrote {} ({} bytes); upload it with `asset push` before the job",
