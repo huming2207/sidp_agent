@@ -76,6 +76,9 @@ impl Connection {
     /// Opens a fresh SIDP connection, and logs in over the network.
     pub fn open(&self) -> Result<DeviceSession, Box<dyn Error>> {
         let timeout = Duration::from_millis(self.timeout_ms);
+        if self.port.starts_with("wss://") {
+            return Err("--port wss://: the device speaks plain WebSocket only; use ws://".into());
+        }
         let Some(address) = self.port.strip_prefix("ws://") else {
             let settle = Duration::from_millis(self.settle_ms);
             let usb = UsbCdc::open(&self.port, self.baud, settle, !self.no_dtr)?;
@@ -126,6 +129,10 @@ impl Connection {
 
 /// `HOST[:PORT]` with port 80, the `ws://` default, when none is given.
 fn with_default_port(host: &str) -> String {
+    // A bare IPv6 address (::1, fe80::2) has colons of its own and no port
+    if host.matches(':').count() > 1 && !host.starts_with('[') {
+        return format!("[{host}]:{WEBSOCKET_PORT}");
+    }
     let has_port = host
         .rsplit_once(':')
         .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
@@ -623,8 +630,11 @@ pub fn job_status(connection: &Connection) -> CommandResult {
     } else {
         println!("Job:      none");
     }
-    let trigger = Trigger::try_from(status.trigger).unwrap_or(Trigger::Manual);
-    println!("Trigger:  {}", trigger_name(trigger));
+    match Trigger::try_from(status.trigger) {
+        Ok(trigger) => println!("Trigger:  {}", trigger_name(trigger)),
+        // From newer firmware: a manual one it is not, perhaps
+        Err(_) => println!("Trigger:  unknown ({})", status.trigger),
+    }
     if status.current_run_id != 0 {
         println!("State:    running (run {})", status.current_run_id);
     } else {
@@ -689,7 +699,7 @@ fn stage_name(stage: Stage) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::firmware_line;
+    use super::{firmware_line, with_default_port};
     use sidp_agent::manage::proto::DeviceInfo;
 
     fn info(commit: &str, modified: bool) -> DeviceInfo {
@@ -714,5 +724,15 @@ mod tests {
         assert_eq!(firmware_line(&info("", true)), "2026.11.0 (modified)");
         // Firmware from before the commit field.
         assert_eq!(firmware_line(&info("", false)), "2026.11.0");
+    }
+
+    #[test]
+    fn hosts_get_the_default_port() {
+        assert_eq!(with_default_port("127.0.0.1"), "127.0.0.1:80");
+        assert_eq!(with_default_port("127.0.0.1:8080"), "127.0.0.1:8080");
+        assert_eq!(with_default_port("[::1]"), "[::1]:80");
+        assert_eq!(with_default_port("[::1]:8080"), "[::1]:8080");
+        assert_eq!(with_default_port("::1"), "[::1]:80"); // not host ":" port 1
+        assert_eq!(with_default_port("fe80::2"), "[fe80::2]:80");
     }
 }
