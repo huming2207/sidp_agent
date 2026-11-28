@@ -475,13 +475,25 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         } => commands::log_pull(&connection, &output, no_ack),
         Command::Power { command } => run_power_command(command),
         Command::Serve { listen } => {
+            // Users must reach it over loopback: an address of one network
+            // card alone would leave them nothing to connect to
+            let ip = listen.ip();
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                return Err(format!(
+                    "--listen {listen}: programs here connect over loopback, so listen on all \
+                     addresses (0.0.0.0:{port} or [::]:{port}) or on a loopback one",
+                    port = listen.port()
+                )
+                .into());
+            }
             let listener = Listener::start(listen, |event| match event {
                 Event::Connected { id, peer } => println!("{id} connected from {peer}"),
                 Event::Disconnected { id } => println!("{id} disconnected"),
             })?;
             let port = listener.local_addr().port();
+            let here = if ip.is_ipv6() { "[::1]" } else { "127.0.0.1" };
             println!(
-                "Listening on {}. Use a device with --port ws://127.0.0.1:{port}/DEVICE_ID",
+                "Listening on {}. Use a device with --port ws://{here}:{port}/DEVICE_ID",
                 listener.local_addr()
             );
             loop {
