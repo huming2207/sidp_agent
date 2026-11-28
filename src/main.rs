@@ -191,8 +191,14 @@ enum IncidentCommand {
     Rm {
         #[command(flatten)]
         connection: Connection,
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        /// The incident's ID; the device takes 0 as all of them, so that needs --all.
+        #[arg(
+            required_unless_present = "all",
+            conflicts_with = "all",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
         id: Option<u32>,
+        /// Delete every incident.
         #[arg(long)]
         all: bool,
     },
