@@ -111,6 +111,26 @@ fn script_field(script: &ScriptRef, sources: &Sources) -> Result<Script> {
             "a job has a script or pre/post procedures, not both".into(),
         ));
     }
+    // As the device checks it, and not a name its own files use
+    if !crate::manage::is_valid_asset_name(script.asset) {
+        return Err(CompileError(format!(
+            "script asset '{}' is not a valid device file name ({})",
+            script.asset,
+            crate::manage::ASSET_NAME_RULE
+        )));
+    }
+    if [
+        crate::manage::FIRMWARE_NAME,
+        "job.pb",
+        crate::manage::STAGED_JOB_NAME,
+    ]
+    .contains(&script.asset)
+    {
+        return Err(CompileError(format!(
+            "script asset '{}' is a reserved name",
+            script.asset
+        )));
+    }
     if sources.images.contains_key(script.asset) {
         return Err(CompileError(format!(
             "the script and an image are both named '{}'",

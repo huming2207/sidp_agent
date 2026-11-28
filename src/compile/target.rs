@@ -187,8 +187,15 @@ fn apply_flash_properties(
     properties: &FlashProperties,
 ) -> Result<()> {
     if let Some(range) = &properties.address_range {
-        algorithm.flash_start = Some(to_u32(range.start, "address_range.start")?);
-        algorithm.flash_end = Some(to_u32(range.end, "address_range.end")?);
+        let start = to_u32(range.start, "address_range.start")?;
+        let end = to_u32(range.end, "address_range.end")?;
+        if end <= start {
+            return Err(CompileError(format!(
+                "address_range.end 0x{end:x} must be past address_range.start 0x{start:x}"
+            )));
+        }
+        algorithm.flash_start = Some(start);
+        algorithm.flash_end = Some(end);
     }
     algorithm.page_size = optional_u32(properties.page_size, "page_size")?.unwrap_or(0);
     algorithm.erased_byte_value = optional_u32(properties.erased_byte_value, "erased_byte_value")?;
@@ -276,7 +283,14 @@ fn convert_esp32(file: &TargetFile, variant: &Variant) -> Result<Esp32> {
     let chip = variant.chip.clone().ok_or_else(|| {
         CompileError("esp32 family requires a 'chip' name (e.g. esp32s31)".into())
     })?;
+    if chip.is_empty() {
+        return Err(CompileError("esp32 'chip' must not be empty".into()));
+    }
     check_len(&chip, MAX_CHIP_LEN, "chip")?;
+    let baud = optional_u32(variant.baud, "baud")?.unwrap_or(DEFAULT_ESP32_BAUD);
+    if baud == 0 {
+        return Err(CompileError("esp32 'baud' must not be 0".into()));
+    }
 
     let pins = file.control_pins.as_ref();
     let reset_level = pins.and_then(|p| p.reset_assert_level.as_deref());
@@ -284,7 +298,7 @@ fn convert_esp32(file: &TargetFile, variant: &Variant) -> Result<Esp32> {
     Ok(Esp32 {
         chip,
         flash_size_kb: optional_u32(variant.flash_size_kb, "flash_size_kb")?,
-        baud: optional_u32(variant.baud, "baud")?.unwrap_or(DEFAULT_ESP32_BAUD),
+        baud,
         reset_assert_high: is_assert_high(reset_level, "reset_assert_level")?,
         boot_assert_high: is_assert_high(boot_level, "boot_assert_level")?,
         images: convert_images(&variant.images)?,

@@ -223,6 +223,22 @@ fn rejects_inputs_the_firmware_cannot_hold() {
 
     let no_page_size = TARGET.replace("      page_size: 0x800\n", "");
     assert!(compile_error(&no_page_size, None).contains("page_size"));
+
+    // The firmware refuses these too
+    // Without sectors: the page grid, which only checks the range itself
+    let inverted = TARGET
+        .replace("\n        end: 0x8040000", "\n        end: 0x8000000")
+        .replace(
+            "      sectors:\n        - size: 0x800\n          address: 0x0\n",
+            "",
+        );
+    assert!(!inverted.contains("sectors:"));
+    let e = compile_error(&inverted, None);
+    assert!(e.contains("must be past"), "{e}");
+    let no_chip = ESP32_TARGET.replace("chip: esp32s31", "chip: ''");
+    assert!(error_of(compile_with(&no_chip, None, None, None, &esp32_images())).contains("chip"));
+    let no_baud = ESP32_TARGET.replace("chip: esp32s31", "chip: esp32s31\n    baud: 0");
+    assert!(error_of(compile_with(&no_baud, None, None, None, &esp32_images())).contains("baud"));
     let wide_address = TARGET.replace("load_address: 0x20000020", "load_address: 0x120000020");
     assert!(compile_error(&wide_address, None).contains("32 bits"));
 }
@@ -342,8 +358,11 @@ fn script_job_carries_the_script() {
 fn script_excludes_procedures_and_image_names() {
     let both = error_of(compile_script(Some(PRE), "rdp.qbc", None));
     assert!(both.contains("not both"), "{both}");
+    // The Cortex-M job's firmware image has this name
     let clash = error_of(compile_script(None, "firmware.bin", None));
-    assert!(clash.contains("both named"), "{clash}");
+    assert!(clash.contains("reserved"), "{clash}");
+    let bad = error_of(compile_script(None, "RDP.qbc", None));
+    assert!(bad.contains("not a valid device file name"), "{bad}");
 }
 
 fn compile_run_end(
