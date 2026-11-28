@@ -18,25 +18,43 @@ pub fn pin(job: &mut Job, hashes: &ImageHashes, warnings: &mut Vec<String>) -> R
         return Err(CompileError("job has no target".into()));
     };
 
-    let mut used = Vec::new();
     if let Some(cortex_m) = target.cortex_m.as_mut() {
         cortex_m.firmware_sha256 = lookup(hashes, FIRMWARE_NAME)?;
-        used.push(FIRMWARE_NAME);
     }
     if let Some(esp32) = target.esp32.as_mut() {
         for image in &mut esp32.images {
-            let name = asset_name(&image.path)?;
-            image.sha256 = lookup(hashes, name)?;
-            used.push(name);
+            image.sha256 = lookup(hashes, asset_name(&image.path)?)?;
         }
     }
 
+    let used = used(job);
     for name in hashes.keys() {
-        if !used.contains(&name.as_str()) {
+        if !used.contains(name) {
             warnings.push(format!("image '{name}' is not used by this job"));
         }
     }
     Ok(())
+}
+
+/// The asset names of the images a job programs.
+pub fn used(job: &Job) -> Vec<String> {
+    let Some(target) = &job.target else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if target.cortex_m.is_some() {
+        names.push(FIRMWARE_NAME.to_owned());
+    }
+    if let Some(esp32) = &target.esp32 {
+        names.extend(
+            esp32
+                .images
+                .iter()
+                .filter_map(|image| asset_name(&image.path).ok())
+                .map(str::to_owned),
+        );
+    }
+    names
 }
 
 /// Device image paths must be `/data/<asset name>`.

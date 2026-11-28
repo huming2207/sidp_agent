@@ -7,7 +7,7 @@ mod procedure;
 mod source;
 mod target;
 
-pub use images::ImageHashes;
+pub use images::{ImageHashes, used as used_images};
 
 use crate::job::{Job, MAX_NAME_LEN, Procedure, RunEnd, SchemaVersion, Script};
 use serde::de::DeserializeOwned;

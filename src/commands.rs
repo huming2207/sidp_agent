@@ -278,6 +278,9 @@ fn read_image(spec: &str) -> Result<(String, Vec<u8>), Box<dyn Error>> {
         )
         .into());
     }
+    if name == "job.pb" || name == manage::STAGED_JOB_NAME {
+        return Err(format!("--image name '{name}' is the device's job file").into());
+    }
     let data = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
     Ok((name.to_owned(), data))
 }
@@ -287,7 +290,9 @@ fn build_job(source: &JobSource) -> Result<BuiltJob, Box<dyn Error>> {
     let mut hashes = ImageHashes::new();
     for spec in &source.images {
         let (name, data) = read_image(spec)?;
-        hashes.insert(name.clone(), manage::sha256(&data));
+        if hashes.insert(name.clone(), manage::sha256(&data)).is_some() {
+            return Err(format!("--image {name} is given twice").into());
+        }
         images.push((name, data));
     }
 
@@ -329,6 +334,9 @@ fn build_job(source: &JobSource) -> Result<BuiltJob, Box<dyn Error>> {
         eprintln!("warning: {warning}");
     }
 
+    // An image the job doesn't program would only take the device's space
+    let used = compile::used_images(&compiled.job);
+    images.retain(|(name, _)| used.contains(name));
     let script_network = script.as_ref().map(|_| source.script_network);
     if let Some(script) = script {
         images.push((script.asset, script.container));
