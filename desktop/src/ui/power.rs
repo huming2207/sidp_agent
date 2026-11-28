@@ -10,8 +10,8 @@ use super::{
 use crate::{
     platform,
     power::{
-        self, Capture, CaptureEvent, DURATIONS, DeviceFeed, DeviceSetting, Range, Recording,
-        SAMPLE_RATES, Source, Stats,
+        self, Capture, CaptureEvent, DURATIONS, DeviceFeed, DeviceSetting, MAX_SAMPLES, Range,
+        Recording, SAMPLE_RATES, Source, Stats,
     },
     worker::Level,
 };
@@ -273,8 +273,22 @@ impl PowerView {
         loop {
             match events.try_recv() {
                 Ok(CaptureEvent::Samples(samples)) => {
-                    self.recording.extend(&samples);
+                    let room = MAX_SAMPLES.saturating_sub(self.recording.len());
+                    self.recording.extend(&samples[..samples.len().min(room)]);
                     changed = true;
+                    if samples.len() > room {
+                        // Memory: a recording only grows while it runs
+                        if let Some(capture) = &self.capture {
+                            capture.stop();
+                        }
+                        self.error = Some(
+                            format!(
+                                "The recording is full ({} at this rate); export it and start another.",
+                                power::format_time(self.recording.duration())
+                            )
+                            .into(),
+                        );
+                    }
                 }
                 Ok(CaptureEvent::Ended(result)) => {
                     self.error = result.err().map(Into::into);

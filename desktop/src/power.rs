@@ -96,6 +96,15 @@ pub const DURATIONS: [Option<Duration>; 4] = [
 /// Samples per summary block, used to draw long recordings quickly.
 const BLOCK: usize = 256;
 
+/// The most samples a recording holds: about 2 hours at 1.7 kS/s (some
+/// 110 MB), 15 hours at 227 S/s.
+pub const MAX_SAMPLES: usize = 12_500_000;
+
+/// Longest stretch a device sample fills on its own, as the average over a
+/// missed conversion or two (so charge stays right). Longer is a gap: a
+/// frame lost on the wire, or the time a debug connection was away.
+const MAX_FILL_S: f64 = 0.05;
+
 /// Minimum, maximum and sum over a run of samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Envelope {
@@ -159,12 +168,27 @@ pub struct Stats {
 /// One measurement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
-    /// Target current, in amperes.
+    /// Target current, in amperes; NaN in a gap.
     pub current: f32,
-    /// Supply voltage (`VPP_INPUT`), in volts.
+    /// Supply voltage (`VPP_INPUT`), in volts; NaN in a gap.
     pub supply: f32,
     /// Range the current was measured in.
     pub range: Range,
+}
+
+impl Sample {
+    /// A point of the grid with no measurement: frames lost on the way, or
+    /// the device's connection away. Left out of statistics, drawing and CSV.
+    pub const GAP: Sample = Sample {
+        current: f32::NAN,
+        supply: f32::NAN,
+        range: Range::Low,
+    };
+
+    /// Whether this is a gap, not a measurement.
+    pub fn is_gap(&self) -> bool {
+        self.current.is_nan()
+    }
 }
 
 /// Samples taken at a fixed rate.
@@ -211,13 +235,14 @@ impl Recording {
         self.sample(self.len().checked_sub(1)?)
     }
 
-    /// Sample `index`.
+    /// Sample `index`; none in a gap.
     pub fn sample(&self, index: usize) -> Option<Sample> {
         Some(Sample {
             current: *self.current.get(index)?,
             supply: self.supply[index],
             range: self.range[index],
         })
+        .filter(|s| !s.is_gap())
     }
 
     /// The sample nearest `time` seconds.
@@ -259,6 +284,7 @@ impl Recording {
             return None;
         }
         let dt = 1.0 / f64::from(self.rate);
+        let mut samples = 0usize;
         let mut sum = 0.0f64;
         let mut energy = 0.0f64;
         let mut min = f32::INFINITY;
@@ -266,9 +292,13 @@ impl Recording {
         let mut supply_sum = 0.0f64;
         let mut supply_min = f32::INFINITY;
         let mut supply_max = f32::NEG_INFINITY;
-        for index in range.clone() {
+        for index in range {
             let current = self.current[index];
             let supply = self.supply[index];
+            if current.is_nan() {
+                continue; // a gap: nothing was measured
+            }
+            samples += 1;
             sum += f64::from(current);
             energy += f64::from(current) * f64::from(supply) * dt;
             min = min.min(current);
@@ -277,7 +307,9 @@ impl Recording {
             supply_min = supply_min.min(supply);
             supply_max = supply_max.max(supply);
         }
-        let samples = range.len();
+        if samples == 0 {
+            return None;
+        }
         Some(Stats {
             samples,
             duration: samples as f64 * dt,
@@ -309,7 +341,8 @@ impl Recording {
             if first >= last {
                 continue;
             }
-            *slot = Some(self.envelope_of(first, last));
+            // NaN only when every sample in it is a gap: min and max skip NaN
+            *slot = Some(self.envelope_of(first, last)).filter(|e| !e.min.is_nan());
         }
         out
     }
@@ -337,6 +370,9 @@ impl Recording {
         writeln!(out, "time_s,current_a,supply_v,range")?;
         let rate = f64::from(self.rate);
         for index in self.indices(from, to) {
+            if self.current[index].is_nan() {
+                continue; // a gap: the time column shows it
+            }
             writeln!(
                 out,
                 "{:.6},{:e},{:.4},{}",
@@ -411,8 +447,14 @@ impl Resampler {
         }
     }
 
-    /// Appends grid samples up to the time of each device sample.
-    pub fn push(&mut self, samples: &[sidp_agent::power::Sample], out: &mut Vec<Sample>) {
+    /// Appends grid samples up to the time of each device sample. Grid points
+    /// a sample lands well past (a gap) are gaps, not copies of it; a jump
+    /// past what a recording holds is an error.
+    pub fn push(
+        &mut self,
+        samples: &[sidp_agent::power::Sample],
+        out: &mut Vec<Sample>,
+    ) -> Result<(), String> {
         for sample in samples {
             let point = Sample {
                 current: sample.current_a as f32,
@@ -424,11 +466,25 @@ impl Resampler {
                 },
             };
             let end = (sample.t_s * self.rate).round().max(0.0) as u64;
-            while self.next <= end {
-                out.push(point);
+            if end < self.next {
+                continue;
+            }
+            let fill = end - self.next + 1;
+            if fill > MAX_SAMPLES as u64 {
+                return Err(format!(
+                    "The power samples' times jumped {:.0} s ahead.",
+                    fill as f64 / self.rate
+                ));
+            }
+            let gap = fill as f64 / self.rate > MAX_FILL_S;
+            while self.next < end {
+                out.push(if gap { Sample::GAP } else { point });
                 self.next += 1;
             }
+            out.push(point);
+            self.next += 1;
         }
+        Ok(())
     }
 }
 
@@ -766,20 +822,59 @@ mod tests {
         // grid still advances with time, so charge stays right.
         let mut resampler = Resampler::new(1000);
         let mut out = Vec::new();
-        resampler.push(
-            &[
-                device_sample(0.0011, 1e-3),
-                device_sample(0.0022, 2e-3),
-                device_sample(0.0055, 3e-3),
-            ],
-            &mut out,
-        );
+        resampler
+            .push(
+                &[
+                    device_sample(0.0011, 1e-3),
+                    device_sample(0.0022, 2e-3),
+                    device_sample(0.0055, 3e-3),
+                ],
+                &mut out,
+            )
+            .unwrap();
         // Grid points 0-1 ms take the first sample, 2 ms the second, and
         // 3-6 ms (5.5 ms rounds up) the one after the missed conversion.
         let currents: Vec<f32> = out.iter().map(|s| s.current).collect();
         assert_eq!(currents, [1e-3, 1e-3, 2e-3, 3e-3, 3e-3, 3e-3, 3e-3]);
         assert_eq!(out[0].range, Range::Mid);
         assert_eq!(out[0].supply, 3.3);
+    }
+
+    #[test]
+    fn a_long_wait_is_a_gap_not_copies() {
+        // A debug connection away for a minute: the next sample doesn't fill it
+        let mut resampler = Resampler::new(1000);
+        let mut out = Vec::new();
+        resampler
+            .push(
+                &[device_sample(0.001, 1e-3), device_sample(60.0, 2e-3)],
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out.len(), 60_001);
+        assert!(out[2..60_000].iter().all(Sample::is_gap));
+        assert_eq!(out[60_000].current, 2e-3);
+
+        let mut recording = Recording::new(1000);
+        recording.extend(&out);
+        let stats = recording.stats(0.0, 61.0).unwrap();
+        assert_eq!(stats.samples, 3); // the gap counts for nothing
+        assert!((stats.charge - (1e-3 + 1e-3 + 2e-3) * 1e-3).abs() < 1e-12);
+        assert!(recording.sample(30_000).is_none());
+        let columns = recording.envelope(0.0, 61.0, 61);
+        assert!(columns[0].is_some() && columns[30].is_none() && columns[60].is_some());
+        let mut csv = Vec::new();
+        recording.write_csv(0.0, 61.0, &mut csv).unwrap();
+        assert_eq!(String::from_utf8(csv).unwrap().lines().count(), 4); // header and 3
+
+        // Times that jump past what a recording holds: refused, nothing built
+        let mut out = Vec::new();
+        assert!(
+            resampler
+                .push(&[device_sample(1e9, 1e-3)], &mut out)
+                .is_err()
+        );
+        assert!(out.is_empty());
     }
 
     #[test]

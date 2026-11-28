@@ -62,11 +62,16 @@ impl Writer {
                     sample.t_s += self.offset_s;
                 }
                 let mut samples = Vec::with_capacity(self.device.len());
-                self.timeline
+                let pushed = self
+                    .timeline
                     .lock()
                     .unwrap()
                     .resampler
                     .push(&self.device, &mut samples);
+                if let Err(message) = pushed {
+                    self.end(Err(message));
+                    return;
+                }
                 if !samples.is_empty()
                     && self
                         .feed
