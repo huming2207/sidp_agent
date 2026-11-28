@@ -4,6 +4,8 @@ use super::*;
 /// Least time to allow a reset: the device may wait 3 s for the core to halt
 /// first, then 1 s for the reset.
 const RESET_TIMEOUT: Duration = Duration::from_secs(10);
+/// The probe's hardware breakpoints match only below this address.
+const FPB_CODE_LIMIT: u32 = 0x2000_0000;
 
 impl<T: Transport> Session<T> {
     /// Add a hardware breakpoint locally; the full set is installed by RUN.
@@ -24,6 +26,14 @@ impl<T: Transport> Session<T> {
                 .any(|r| r.contains(u64::from(address), 2) && r.flags & 4 != 0)
         {
             return Err(Error::State("breakpoint address is not executable/aligned"));
+        }
+        // The probe's FPB comparators only match in the code region; RUN
+        // would refuse a breakpoint in RAM (NO_BREAKPOINT_SLOT), which GDB
+        // can only take as fatal
+        if address >= FPB_CODE_LIMIT {
+            return Err(Error::State(
+                "hardware breakpoints only work below 0x20000000 (code, not RAM)",
+            ));
         }
         let id = self.next_breakpoint;
         self.next_breakpoint = id

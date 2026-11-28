@@ -97,13 +97,13 @@ fn attach_requests_connect_under_reset_only_when_asked() {
 }
 #[test]
 fn snapshot_hits_and_run_invalidation() {
-    let (mut session, wire) = setup(15);
+    let (mut session, wire) = setup_with_flash(0x0800_0000, 0x4_0000);
     assert_eq!(session.read_registers(&[0, 13]).unwrap()[&0], Some(7));
     let mut bytes = [0; 4];
     session.read_memory(0x20000100, &mut bytes).unwrap();
     assert_eq!(bytes, [1, 2, 3, 4]);
     assert_eq!(session.request_count(), 1);
-    session.add_breakpoint(0x20000000).unwrap();
+    session.add_breakpoint(0x0800_0000).unwrap();
     assert_eq!(wire.borrow().sent.len(), 1);
     wire.borrow_mut().incoming.push_back(response(0x20, 2, &[]));
     session.run(false).unwrap();
@@ -116,6 +116,15 @@ fn snapshot_hits_and_run_invalidation() {
     session.poll(Duration::from_millis(1)).unwrap();
     assert_eq!(session.read_registers(&[0]).unwrap()[&0], None);
     assert_eq!(session.request_count(), 2);
+}
+#[test]
+fn hardware_breakpoints_in_ram_are_refused() {
+    // RAM is executable, but the FPB matches only below 0x20000000: RUN would
+    // refuse it, which GDB can only take as fatal
+    let (mut session, _) = setup_with_flash(0x0800_0000, 0x4_0000);
+    let e = session.add_breakpoint(0x2000_0100).unwrap_err();
+    assert!(e.to_string().contains("below 0x20000000"), "{e}");
+    session.add_breakpoint(0x0800_0100).unwrap();
 }
 #[test]
 fn timeout_and_wrong_response_close_without_replay() {
