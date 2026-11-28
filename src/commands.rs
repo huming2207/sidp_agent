@@ -255,11 +255,19 @@ struct BuiltJob {
     script_network: Option<bool>,
 }
 
-/// Reads one line from standard input after printing `prompt`.
+/// Reads one line from standard input after printing `prompt`. The end of
+/// the input is an error, not an empty answer: an empty WiFi password means
+/// an open network.
 pub fn read_line(prompt: &str) -> std::io::Result<String> {
     eprint!("{prompt}");
     let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        eprintln!();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "no answer: the input ended",
+        ));
+    }
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
