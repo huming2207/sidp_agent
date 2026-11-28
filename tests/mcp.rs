@@ -42,6 +42,8 @@ struct Device {
     first_result: Option<ScriptResult>,
     incidents: Vec<(u32, Vec<u8>)>,
     status: i32,
+    session_gone: bool, // the probe ended the session: AGENT_CLOSE says NO_SESSION
+    js_version: Option<String>, // the probe's QuickJS, when not ours
 }
 
 struct Fake(Arc<Mutex<Device>>);
@@ -59,7 +61,10 @@ impl Device {
         Ok(match frame.opcode {
             0x0100 => DeviceInfo {
                 serial: "SN1".into(),
-                js_version: sidp_qjsc::version().into(),
+                js_version: self
+                    .js_version
+                    .clone()
+                    .unwrap_or_else(|| sidp_qjsc::version().into()),
                 js_arena_kb: 2048,
                 ..Default::default()
             }
@@ -81,6 +86,9 @@ impl Device {
             }
             agent::AGENT_CLOSE => {
                 self.closes += 1;
+                if self.session_gone {
+                    self.status = agent::STATUS_NO_SESSION;
+                }
                 Vec::new()
             }
             agent::SCRIPT_EVAL => {
@@ -628,6 +636,7 @@ fn wait_event_reads_after_the_cursor_and_reports_gaps() {
             ),
             call(2, "wait_event", json!({"timeout_ms": 0})),
             call(3, "wait_event", json!({"after_seq": 0, "timeout_ms": 0})),
+            call(4, "wait_event", json!({"after_seq": 50, "timeout_ms": 0})),
         ],
     );
     let (v, _) = tool_json(&replies, 1);
@@ -647,6 +656,12 @@ fn wait_event_reads_after_the_cursor_and_reports_gaps() {
     let (v, _) = tool_json(&replies, 3);
     assert_eq!(v["events"].as_array().unwrap().len(), 4);
     assert_eq!(v["missed"], 2); // 2 and 3 were overwritten
+    let (v, _) = tool_json(&replies, 4);
+    assert_eq!(v["events"].as_array().unwrap().len(), 4); // renumbered: read from the start
+    assert!(
+        v["notes"][0].as_str().unwrap().contains("renumbered"),
+        "{v}"
+    );
 }
 
 #[test]
@@ -898,6 +913,56 @@ fn scripts_that_fail_are_tool_errors() {
     assert!(!err && v["outcome"] == "pending", "{v}"); // not done yet is not a failure
     let (v, err) = tool_json(&replies, 4);
     assert!(!err && v["value"] == 1, "{v}");
+}
+
+#[test]
+fn a_trap_arms_when_the_probe_already_ended_the_session() {
+    let device = Arc::new(Mutex::new(Device::default()));
+    device.lock().unwrap().session_gone = true;
+    let replies = serve(
+        &device,
+        &[
+            init(),
+            call(1, "eval", json!({"code": "1"})),
+            call(2, "arm_trap", json!({"source": "1;", "trap_name": "t"})),
+            call(3, "arm_trap", json!({"source": "1;", "trap_name": "u"})),
+        ],
+    );
+    for id in [2, 3] {
+        let (v, err) = tool_json(&replies, id);
+        assert!(!err && v["armed"] == true, "{id}: {v}");
+    }
+    assert_eq!(device.lock().unwrap().closes, 1); // the second found no session to close
+}
+
+#[test]
+fn a_quickjs_mismatch_only_stops_scripts() {
+    let device = Arc::new(Mutex::new(Device::default()));
+    device.lock().unwrap().js_version = Some("0.1.0".into());
+    let replies = serve(
+        &device,
+        &[
+            init(),
+            call(1, "device_info", json!({})),
+            call(2, "trap_status", json!({})),
+            call(3, "list_incidents", json!({})),
+            call(4, "eval", json!({"code": "1"})),
+            call(5, "arm_trap", json!({"source": "1;", "trap_name": "t"})),
+        ],
+    );
+    let (v, err) = tool_json(&replies, 1);
+    assert!(!err && v["probe"]["js_version"] == "0.1.0", "{v}");
+    assert_eq!(v["probe"]["scripts_usable"], false);
+    assert!(!tool_json(&replies, 2).1 && !tool_json(&replies, 3).1);
+    for id in [4, 5] {
+        let (v, err) = tool_json(&replies, id);
+        assert!(
+            err && v.as_str().unwrap().contains("QuickJS-NG 0.1.0"),
+            "{id}: {v}"
+        );
+    }
+    let d = device.lock().unwrap();
+    assert!(d.evals.is_empty() && d.trap.is_none() && d.opens.is_empty());
 }
 
 #[test]

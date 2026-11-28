@@ -9,6 +9,7 @@ use crate::{
         self, Allow, Capture, Incident, Outcome, ScriptResult, SessionEnd, SessionInfo, Symbols,
         TrapConfig, TrapMode,
     },
+    manage::proto::DeviceInfo,
     script,
     session::{self, Session},
     transport::Transport,
@@ -462,6 +463,7 @@ pub struct Device {
     connect: Connect,
     options: Options,
     conn: Option<DeviceSession>,
+    probe: Option<DeviceInfo>, // what the connection's probe said when it opened
     info: Option<SessionInfo>,
     lost: Option<String>, // why the last session ended, until a new one says so
     cursor: u32,
@@ -536,6 +538,7 @@ impl Device {
             connect,
             options,
             conn: None,
+            probe: None,
             info: None,
             lost: None,
             cursor: 0,
@@ -571,7 +574,9 @@ impl Device {
         if let Some(mut conn) = self.conn.take() {
             conn.close();
         }
+        self.probe = None;
         self.info = None;
+        self.trap_noted = false; // a new connection notes the trap and reads its events from the start
     }
 
     fn connection(&mut self) -> Result<&mut DeviceSession, String> {
@@ -581,10 +586,19 @@ impl Device {
         if self.conn.is_none() {
             let mut conn = (self.connect)()?;
             let info = conn.device_info().map_err(|e| session_error(&e))?;
-            script::check_device(&info, false).map_err(|e| e.0)?;
+            self.probe = Some(info);
             self.conn = Some(conn);
         }
         Ok(self.conn.as_mut().unwrap())
+    }
+
+    /// Before sending a script: the probe must run the QuickJS this server
+    /// compiles for. Tools that send none (trap status, incidents,
+    /// device_info) work with any.
+    fn check_scripts(&mut self) -> Result<(), String> {
+        self.connection()?;
+        let probe = self.probe.as_ref().expect("connection() sets it");
+        script::check_device(probe, false).map_err(|e| e.0)
     }
 
     /// The connection with a session open; `notes` gets what the agent should know about it.
@@ -718,8 +732,8 @@ impl Device {
                 "elf_functions": self.options.symbols.as_ref().map_or(0, Symbols::len),
             },
         });
-        let conn = self.connection()?;
-        let info = conn.device_info().map_err(|e| session_error(&e))?;
+        let info = self.with_connection(|c| c.device_info())?;
+        let scripts = script::check_device(&info, false);
         out["probe"] = json!({
             "serial": info.serial,
             "firmware": info.firmware_version,
@@ -728,7 +742,11 @@ impl Device {
             "hardware": info.hardware,
             "js_version": info.js_version,
             "js_arena_kb": info.js_arena_kb,
+            "scripts_usable": scripts.is_ok(),
         });
+        if let Err(e) = scripts {
+            out["probe"]["scripts_problem"] = e.0.into();
+        }
         out["session"] = match &self.info {
             Some(s) => json!({
                 "open": true,
@@ -778,6 +796,7 @@ impl Device {
         wait: Duration,
         notes: &mut Vec<String>,
     ) -> Result<ScriptResult, String> {
+        self.check_scripts()?;
         self.evals += 1;
         let name = format!("eval{}.js", self.evals);
         let blob = sidp_qjsc::compile_eval_container(code, &name, Strip::None)
@@ -815,6 +834,7 @@ impl Device {
         let blob = sidp_qjsc::compile_container(source, name, Strip::None)
             .map_err(|e| format!("doesn't compile: {e}"))?;
         let wait = wait_ms(args)?;
+        self.check_scripts()?;
         let r = self.with_session(notes, |c| c.script_run(&blob, wait))?;
         Ok(self.script_result(r))
     }
@@ -881,10 +901,14 @@ impl Device {
                 dropped = read.dropped;
                 newest = read.newest_seq;
                 if after > newest {
+                    // The probe restarted (its numbering starts again), or the
+                    // number came from another session: read what it has
                     notes.push(format!(
-                        "after_seq {after} is past the newest event, {newest}; reading from there"
+                        "after_seq {after} is past the newest event, {newest}: the probe's events \
+                         were renumbered (it restarted?); reading them from the start"
                     ));
-                    after = newest;
+                    after = 0;
+                    continue;
                 }
                 let Some(last) = read.events.last().map(|e| e.seq) else {
                     break;
@@ -1066,6 +1090,7 @@ impl Device {
         }
         let status = self.with_connection(|c| c.trap_status())?;
         let Some(cfg) = status.config else {
+            self.trap_noted = false; // a trap armed later is noted, and read from its start
             return Ok(false);
         };
         if !self.trap_noted {
@@ -1123,9 +1148,13 @@ impl Device {
         let blob = sidp_qjsc::compile_container(source, name, Strip::None)
             .map_err(|e| format!("doesn't compile: {e}"))?;
         let wait = wait_ms(args)?;
-        if self.info.is_some() {
-            self.with_connection(|c| c.agent_close())?;
-            self.info = None;
+        self.check_scripts()?;
+        if self.info.take().is_some() {
+            // Gone already (the probe ended it) is as good as closed
+            self.with_connection(|c| match c.agent_close() {
+                Err(session::Error::Status(agent::STATUS_NO_SESSION)) => Ok(()),
+                r => r,
+            })?;
             notes.push("The agent session was closed to arm the trap.".into());
         }
         let config = TrapConfig {
@@ -1221,7 +1250,9 @@ impl Device {
             conn.close();
         }
         let was_open = self.info.take().is_some();
+        self.probe = None;
         self.lost = None;
+        self.trap_noted = false;
         result.map_err(|e| session_error(&e))?;
         Ok(json!({ "closed": was_open }))
     }
