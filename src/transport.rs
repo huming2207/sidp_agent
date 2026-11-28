@@ -229,6 +229,10 @@ const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// target after one (it retries cleanup for up to 3 s).
 const WEBSOCKET_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Messages read past a receive's deadline, so a frame queued behind pings
+/// or a bad frame isn't left for the next poll.
+const LATE_READS: u32 = 16;
+
 /// A Soul Injector connected over WiFi.
 ///
 /// The device connects to this computer, so the agent listens. The device
@@ -387,7 +391,9 @@ impl WebSocket {
                 Err(tungstenite::Error::Io(e))
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
                     ) => {}
                 Err(e) => return Err(websocket_error(e)),
             }
@@ -437,6 +443,9 @@ impl Transport for WebSocket {
 
     fn receive(&mut self, timeout: Duration) -> io::Result<Option<Frame>> {
         let deadline = Instant::now() + timeout;
+        // Past the deadline, messages already here are still read (a frame
+        // may wait behind a ping), but not forever
+        let mut late_reads = 0;
         loop {
             let time = deadline.saturating_duration_since(Instant::now());
             let socket = self.socket()?;
@@ -463,7 +472,18 @@ impl Transport for WebSocket {
                         "the Soul Injector ended the connection; USB may have taken over",
                     ));
                 }
+                Ok(Message::Ping(_)) => {
+                    // tungstenite queues the pong until the next read or
+                    // write; with nobody polling, the device would give up
+                    match socket.flush() {
+                        Ok(()) => {}
+                        Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                        }
+                        Err(e) => return Err(websocket_error(e)),
+                    }
+                }
                 Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(tungstenite::Error::Io(e))
                     if matches!(
                         e.kind(),
@@ -475,7 +495,10 @@ impl Transport for WebSocket {
                 Err(e) => return Err(websocket_error(e)),
             }
             if Instant::now() >= deadline {
-                return Ok(None);
+                late_reads += 1;
+                if late_reads > LATE_READS {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -645,6 +668,37 @@ mod tests {
         ws.send(&frame(9), Duration::from_secs(1)).unwrap();
         ws.close();
         device.join().unwrap();
+    }
+
+    #[test]
+    fn websocket_poll_answers_a_ping_and_takes_the_frame_behind_it() {
+        let address = free_address();
+        let frame = Frame {
+            kind: LOG,
+            opcode: 0x210,
+            id: 0,
+            payload: vec![7; 20],
+        };
+        let sent = frame.clone();
+        let (pinged_tx, pinged) = std::sync::mpsc::channel();
+        let device = std::thread::spawn(move || {
+            let mut socket = fake_device(address, "ready");
+            socket.send(Message::Ping(vec![1].into())).unwrap();
+            socket
+                .send(Message::Binary(sent.encode().unwrap().into()))
+                .unwrap();
+            pinged_tx.send(()).unwrap();
+            match socket.read().unwrap() {
+                Message::Pong(data) => assert_eq!(data.as_ref(), [1]),
+                other => panic!("{other:?}"),
+            }
+        });
+        let mut ws = WebSocket::accept(address, Duration::from_secs(5)).unwrap();
+        pinged.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50)); // both on this side's socket
+        assert_eq!(ws.receive(Duration::ZERO).unwrap(), Some(frame));
+        device.join().unwrap(); // got the pong with no further reads here
+        ws.socket = None; // the device is gone: no "close"
     }
 
     #[test]
