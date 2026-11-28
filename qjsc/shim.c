@@ -47,6 +47,8 @@ const char *sidp_qjsc_version(void)
     return JS_GetVersion();
 }
 
+#define COMPILE_STACK_SIZE (256 * 1024)
+
 /* src[len] must be 0. On success *out is malloc'd bytecode, else *err a malloc'd message.
  * script: an async global script (qjsc-esp -e) instead of a module. */
 int sidp_qjsc_compile(const char *src, size_t len, const char *name, int strip, int script, uint8_t **out,
@@ -55,6 +57,12 @@ int sidp_qjsc_compile(const char *src, size_t len, const char *name, int strip, 
     *out = NULL;
     *err = NULL;
     JSRuntime *rt = JS_NewRuntime();
+    if (rt) {
+        /* QuickJS checks for 1 MiB of stack by default: all of a Windows main
+         * thread's, more than a macOS secondary thread has. Deeply nested
+         * source would overflow the real stack before the parser noticed. */
+        JS_SetMaxStackSize(rt, COMPILE_STACK_SIZE);
+    }
     JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
     if (!ctx) {
         if (rt) {

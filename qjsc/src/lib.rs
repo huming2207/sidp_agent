@@ -186,6 +186,24 @@ mod tests {
     }
 
     #[test]
+    fn deep_nesting_is_an_error_even_on_a_small_stack() {
+        // A macOS secondary thread's 512 KiB: the parser must stop itself
+        let depth = 200_000;
+        let src = format!(
+            "export const x = {}1{};\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let result = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || compile(&src, "deep.js", Strip::Source))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(result.unwrap_err().to_string().contains("stack"));
+    }
+
+    #[test]
     fn refuses_local_imports() {
         let err = compile("import { x } from './lib.js';\n", "a.js", Strip::Source).unwrap_err();
         assert!(err.0.contains("bundle local files"), "{err}");
