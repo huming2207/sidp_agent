@@ -139,7 +139,6 @@ pub fn serve(
                 initialized = true;
                 Ok(initialize(&params))
             }
-            "ping" => Ok(json!({})),
             _ if !initialized => Err((INVALID_REQUEST, "initialize first".to_owned())),
             "tools/list" => Ok(json!({ "tools": tools::list() })),
             "tools/call" => call_tool(&mut device, &params, &cancel),
@@ -188,27 +187,67 @@ fn read_messages(
             );
             continue;
         }
+        if !message.is_object() {
+            send(
+                out,
+                &error(&Value::Null, INVALID_REQUEST, "not a JSON-RPC message"),
+            );
+            continue;
+        }
         let id = message.get("id").cloned();
-        match (message.get("method").and_then(Value::as_str), id) {
-            (Some("notifications/cancelled"), None) => {
-                if let Some(id) = message.pointer("/params/requestId") {
+        let method = message.get("method");
+        if method.is_none()
+            && id.is_some()
+            && (message.get("result").is_some() || message.get("error").is_some())
+        {
+            continue; // a response; this server sends no requests
+        }
+        // An id that isn't a string or a number can't be echoed back
+        let reply_id = match &id {
+            Some(i) if i.is_string() || i.is_number() => i.clone(),
+            _ => Value::Null,
+        };
+        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            send(
+                out,
+                &error(&reply_id, INVALID_REQUEST, "jsonrpc must be \"2.0\""),
+            );
+            continue;
+        }
+        let Some(method) = method.and_then(Value::as_str) else {
+            send(
+                out,
+                &error(&reply_id, INVALID_REQUEST, "method must be a string"),
+            );
+            continue;
+        };
+        match id {
+            None => {
+                if method == "notifications/cancelled"
+                    && let Some(id) = message.pointer("/params/requestId")
+                {
                     cancel.cancel(id);
                 }
+                // other notifications need nothing
             }
-            (Some(_), None) => {} // other notifications need nothing
-            (Some(_), Some(id)) if id.is_string() || id.is_number() => {
+            Some(id) if id.is_string() || id.is_number() => {
+                // Answered here, not behind a tool call that may take a minute:
+                // clients use ping to see the server is alive
+                if method == "ping" {
+                    send(out, &result(&id, json!({})));
+                    continue;
+                }
                 if tx.send((id, message)).is_err() {
                     break;
                 }
             }
-            (Some(_), Some(id)) => send(
+            Some(_) => send(
                 out,
-                &error(&id, INVALID_REQUEST, "id must be a string or a number"),
-            ),
-            (None, Some(_)) => {} // a response; this server sends no requests
-            (None, None) => send(
-                out,
-                &error(&Value::Null, INVALID_REQUEST, "not a JSON-RPC message"),
+                &error(
+                    &Value::Null,
+                    INVALID_REQUEST,
+                    "id must be a string or a number",
+                ),
             ),
         }
     }

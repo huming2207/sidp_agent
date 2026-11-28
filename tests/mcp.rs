@@ -378,6 +378,42 @@ fn handshake_lists_and_errors() {
 }
 
 #[test]
+fn ping_is_answered_while_a_tool_waits() {
+    let device = Arc::new(Mutex::new(Device::default()));
+    let replies = serve(
+        &device,
+        &[
+            init(),
+            call(1, "wait_event", json!({"timeout_ms": 1000})),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        ],
+    );
+    let at = |id: u64| replies.iter().position(|r| r["id"] == id).unwrap();
+    assert!(at(2) < at(1), "ping waited for wait_event: {replies:?}");
+}
+
+#[test]
+fn malformed_messages_get_errors() {
+    let device = Arc::new(Mutex::new(Device::default()));
+    let replies = serve(
+        &device,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": 123}),
+            json!({"jsonrpc": "2.0", "id": true, "method": "ping"}),
+            json!({"id": 3, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 4, "result": {}}),
+            json!(5),
+        ],
+    );
+    assert_eq!(reply(&replies, 1)["error"]["code"], -32600);
+    assert_eq!(reply(&replies, 3)["error"]["code"], -32600);
+    let nulls: Vec<&Value> = replies.iter().filter(|r| r["id"].is_null()).collect();
+    assert_eq!(nulls.len(), 2, "{replies:?}"); // the bad id isn't echoed; nor is 5's
+    assert!(nulls.iter().all(|r| r["error"]["code"] == -32600));
+    assert_eq!(replies.len(), 4); // nothing for the response
+}
+
+#[test]
 fn unknown_protocol_version_gets_the_newest_and_garbage_gets_parse_errors() {
     let device = Arc::new(Mutex::new(Device::default()));
     let out = Out::default();
