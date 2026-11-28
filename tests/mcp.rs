@@ -393,6 +393,48 @@ fn ping_is_answered_while_a_tool_waits() {
 }
 
 #[test]
+fn arguments_are_checked() {
+    let device = Arc::new(Mutex::new(Device::default()));
+    let replies = serve(
+        &device,
+        &[
+            init(),
+            call(1, "eval", json!({"code": "1", "wait_ms": 1000})),
+            call(
+                2,
+                "arm_trap",
+                json!({"source": "x", "trap_name": "t", "mode": 5}),
+            ),
+            call(3, "halt", json!({"force": true})),
+            call(
+                4,
+                "read_memory",
+                json!({"address": "0x20000000", "length": 4, "extra": null}),
+            ),
+        ],
+    );
+    let (text, is_error) = tool_json(&replies, 1);
+    assert!(is_error);
+    assert!(
+        text.as_str().unwrap().contains("no argument wait_ms"),
+        "{text}"
+    );
+    assert!(text.as_str().unwrap().contains("timeout_ms"), "{text}");
+    let (text, is_error) = tool_json(&replies, 2);
+    assert!(
+        is_error && text.as_str().unwrap().contains("mode"),
+        "{text}"
+    );
+    let (text, is_error) = tool_json(&replies, 3);
+    assert!(
+        is_error && text.as_str().unwrap().contains("no arguments"),
+        "{text}"
+    );
+    assert!(tool_json(&replies, 4).1); // unknown, even when null
+    assert!(device.lock().unwrap().evals.is_empty()); // none reached the probe
+}
+
+#[test]
 fn malformed_messages_get_errors() {
     let device = Arc::new(Mutex::new(Device::default()));
     let replies = serve(

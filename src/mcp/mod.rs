@@ -291,6 +291,9 @@ fn call_tool(
     if !tools::exists(name) {
         return Err((INVALID_PARAMS, format!("no tool {name}")));
     }
+    if let Err(e) = tools::check_args(name, &args) {
+        return Ok(json!({ "content": [{ "type": "text", "text": e }], "isError": true }));
+    }
     let (text, is_error) = match device.call(name, &args, cancel) {
         Ok(v) => (serde_json::to_string_pretty(&v).unwrap(), false),
         Err(e) => (e, true),

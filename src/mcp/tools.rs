@@ -59,7 +59,7 @@ fn no_args() -> Value {
 fn wait_arg(what: &str) -> Value {
     json!({
         "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS,
-        "description": format!("How long to wait for {what}, in ms (default {DEFAULT_WAIT_MS}). \
+        "description": format!("How long to wait for {what}, in ms; 0 or absent: {DEFAULT_WAIT_MS}. \
                                 Past it the script carries on and its result comes as a 'result' event."),
     })
 }
@@ -181,7 +181,8 @@ const TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "address": { "type": ["integer", "string"], "description": "A number or a hex string like 0x20000000." },
+                    "address": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "string" }],
+                                 "description": "A number or a hex string like 0x20000000." },
                     "length": { "type": "integer", "minimum": 1, "maximum": MAX_READ },
                 },
                 "required": ["address", "length"],
@@ -229,7 +230,8 @@ const TOOLS: &[Tool] = &[
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "address": { "type": ["integer", "string"] },
+                    "address": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "string" }],
+                                 "description": "A number or a hex string like 0x08000100." },
                 },
                 "additionalProperties": false,
             })
@@ -261,7 +263,7 @@ const TOOLS: &[Tool] = &[
                                             "description": "More are only counted; 0 for the probe's default." },
                     "throttle_hold_ms": { "anyOf": [
                                               { "type": "integer", "minimum": 0, "maximum": 86_400_000 },
-                                              { "const": "forever" } ],
+                                              { "type": "string", "enum": ["forever"] } ],
                                           "description": "How long a throttled watch (over 10 firings a second) \
                                                           holds the target before the trap lets it run; 0 for the \
                                                           probe's default (10 s), \"forever\" until resumed." },
@@ -366,6 +368,53 @@ pub fn list() -> Value {
 /// Whether there is a tool called `name`.
 pub fn exists(name: &str) -> bool {
     TOOLS.iter().any(|t| t.name == name)
+}
+
+fn type_ok(v: &Value, schema: &Value) -> bool {
+    if let Some(any) = schema["anyOf"].as_array() {
+        return any.iter().any(|s| type_ok(v, s));
+    }
+    match schema["type"].as_str() {
+        Some("integer") => v.is_u64() || v.is_i64(),
+        Some("string") => v.is_string(),
+        Some("array") => v.is_array(),
+        Some("boolean") => v.is_boolean(),
+        Some("object") => v.is_object(),
+        _ => true,
+    }
+}
+
+/// Refuses arguments `name` doesn't take, and ones of the wrong type: a
+/// misspelt option would otherwise be ignored and its default used.
+pub fn check_args(name: &str, args: &Value) -> Result<(), String> {
+    let Some(tool) = TOOLS.iter().find(|t| t.name == name) else {
+        return Err(format!("no tool {name}"));
+    };
+    let schema = (tool.schema)();
+    let props = schema["properties"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let Some(args) = args.as_object() else {
+        return Ok(());
+    };
+    for (key, v) in args {
+        let Some(prop) = props.get(key) else {
+            let known: Vec<&str> = props.keys().map(String::as_str).collect();
+            return Err(if known.is_empty() {
+                format!("{name} takes no arguments (got {key})")
+            } else {
+                format!(
+                    "{name} has no argument {key}; it takes {}",
+                    known.join(", ")
+                )
+            });
+        };
+        if !v.is_null() && !type_ok(v, prop) {
+            return Err(format!("{name}: {key} has the wrong type ({v})"));
+        }
+    }
+    Ok(())
 }
 
 /// The device behind the tools; one at a time.
