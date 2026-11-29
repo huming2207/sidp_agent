@@ -278,6 +278,15 @@ impl State {
                 profile.debug.port = DEFAULT_GDB_PORT;
             }
         }
+        // 0 in an edited file: every request would time out at once, and
+        // the listener would take a port no device is set up to reach
+        let defaults = Settings::default();
+        if self.settings.timeout_ms == 0 {
+            self.settings.timeout_ms = defaults.timeout_ms;
+        }
+        if self.settings.listen_port == 0 {
+            self.settings.listen_port = defaults.listen_port;
+        }
     }
 
     /// The profile shown.
@@ -385,6 +394,19 @@ mod tests {
         state.remove_selected();
         assert_eq!(state.profiles.len(), 1);
         assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn zero_settings_get_their_defaults() {
+        let mut state = State::default();
+        state.settings.timeout_ms = 0;
+        state.settings.listen_port = 0;
+        state.normalize();
+        assert_eq!(state.settings.timeout_ms, 5000);
+        assert_eq!(
+            state.settings.listen_port,
+            sidp_agent::transport::WEBSOCKET_PORT
+        );
     }
 
     #[test]

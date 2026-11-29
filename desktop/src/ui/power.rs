@@ -1216,7 +1216,7 @@ impl Render for PowerView {
                 ))
             })
             .when_some(self.error.clone(), |this, error| {
-                this.child(notice(Level::Info, error, cx))
+                this.child(notice(Level::Error, error, cx)) // why the capture ended
             })
             .child(readouts)
             .child(chart)

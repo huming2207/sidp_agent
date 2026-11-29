@@ -181,6 +181,8 @@ pub struct AppView {
     pub(super) summary: Option<Result<TargetSummary, String>>,
     pub(super) readiness: Readiness,
     check_task: Option<Task<()>>,
+    /// The latest GDB search; a new one replaces (cancels) it.
+    gdb_scan: Option<Task<()>>,
 
     pub(super) ports: Vec<Port>,
     pub(super) device: Option<DeviceSnapshot>,
@@ -305,6 +307,7 @@ impl AppView {
             summary: None,
             readiness: Readiness::Checking,
             check_task: None,
+            gdb_scan: None,
             ports: Vec::new(),
             device: None,
             device_error: None,
@@ -648,7 +651,7 @@ impl AppView {
 
         // Without a usable target.yaml, offer the Cortex-M firmware image,
         // which is what most profiles need.
-        let wanted: Vec<String> = match self.summary.as_ref() {
+        let mut wanted: Vec<String> = match self.summary.as_ref() {
             None => vec![sidp_agent::manage::FIRMWARE_NAME.to_owned()],
             Some(Ok(summary)) => summary
                 .variant(profile.variant.as_deref())
@@ -656,6 +659,10 @@ impl AppView {
                 .unwrap_or_default(),
             Some(Err(_)) => self.image_inputs.iter().map(|i| i.name.clone()).collect(),
         };
+        // One field per file: an image programmed at two offsets is listed
+        // twice, and two fields would share an element ID
+        let mut seen = std::collections::BTreeSet::new();
+        wanted.retain(|name| seen.insert(name.clone()));
         if wanted.iter().eq(self.image_inputs.iter().map(|i| &i.name)) {
             return;
         }
@@ -970,7 +977,8 @@ impl AppView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        // Kept in _tasks, every rescan added one for as long as the app ran
+        self.gdb_scan = Some(task);
     }
 
     fn refresh_gdb_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
