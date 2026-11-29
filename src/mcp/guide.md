@@ -213,3 +213,8 @@ Its top level never finishes, so `arm_trap` answers `pending`; it is armed.
   Keep halts short, or ask the person first when the target drives hardware.
 - The session ends with the target left as the person chose (`device_info`
   shows `session_end`).
+- The probe's screen is for the person at the bench. `ui.show()` puts a
+  caption, a detail and a bar there, in the probe's layout: say what you're
+  doing ("Measuring sleep current") or what they should do (`level:
+  'attention'`, "Press the button"). Keep it short and plain, and `clear()`
+  it when done: it also goes when your runtime ends.

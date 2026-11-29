@@ -1,9 +1,9 @@
 // Soul Injector agent session API: what scripts can call.
 //
 // eval: a script (no import/export) with these globals: target, flash, crypto,
-// agent, console. Its value is the last statement's; top-level await works.
+// agent, ui, console. Its value is the last statement's; top-level await works.
 // run_script: an ES module that imports the same things from 'si:target',
-// 'si:flash', 'si:crypto' and 'si:agent'.
+// 'si:flash', 'si:crypto', 'si:agent' and 'si:ui'.
 // There are no timers (setTimeout/setInterval), no fetch, no files: wait with
 // `await target.delay(ms)` or `target.poll32(...)`.
 
@@ -102,6 +102,31 @@ declare namespace agent {
     function incident(name: string, data?: unknown): Promise<number>;
     function watches(): WatchInfo[];
     function permissions(): { write: boolean; flash: boolean; reset: boolean };
+}
+
+/** The probe's screen, for the person at the bench: a caption, a detail, a progress
+ *  bar and a level, in the probe's own layout. Nothing else can be drawn. */
+declare namespace ui {
+    type Level =
+        | 'normal'     // black; the header says what the probe is doing (DEBUGGING in a session)
+        | 'attention'  // amber: someone should act, e.g. "Press the button"
+        | 'error'      // red
+        | 'done';      // green
+    interface Screen {
+        caption: string;     // one line that fits the screen: about 20 characters, fewer with a bar
+        detail?: string;     // at most two lines (one '\n'), each fitting: about 45 characters
+        level?: Level;       // default 'normal'
+        progress?: number;   // 0-100: a bar with its percentage; absent: no bar
+    }
+    // Text: printable ASCII only. Text that doesn't fit, an unknown key or a bad value
+    // throws (RangeError/TypeError) saying what's wrong; nothing changes then.
+    /** Shows it in place of the probe's own screen; returns at once. It stays until the
+     *  probe has a newer screen of its own, clear(), or the runtime ends. */
+    function show(screen: Screen): void;
+    /** The bar of the screen shown, when it has one. */
+    function progress(percent: number): void;
+    /** The probe's own screen again. */
+    function clear(): void;
 }
 
 interface WatchSpec {

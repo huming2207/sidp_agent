@@ -106,7 +106,7 @@ const TOOLS: &[Tool] = &[
         description: "Runs JavaScript in the session's runtime (starting one if none runs) and \
                       returns the value of its last statement as JSON. Top-level await works; \
                       `var`s and functions persist, and so do globalThis properties a run_script \
-                      module set. Globals: target, flash, crypto, agent, console. Writes, flash \
+                      module set. Globals: target, flash, crypto, agent, ui, console. Writes, flash \
                       and reset need the permissions device_info shows.",
         schema: || {
             json!({
@@ -126,7 +126,7 @@ const TOOLS: &[Tool] = &[
         title: "Run a module",
         description: "Replaces the session's runtime with an ES module: the old runtime, its \
                       watches and its globals end first. For watches and code that keeps \
-                      running; it may import from si:target, si:flash, si:crypto and si:agent. \
+                      running; it may import from si:target, si:flash, si:crypto, si:agent and si:ui. \
                       Returns once the module's top level finished (or threw).",
         schema: || {
             json!({
