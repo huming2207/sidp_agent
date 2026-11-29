@@ -444,9 +444,12 @@ impl PowerView {
         let directory = platform::data_dir().unwrap_or_else(std::env::temp_dir);
         let _ = std::fs::create_dir_all(&directory);
         let receiver = cx.prompt_for_new_path(&directory, Some("power.csv"));
-        let recording = self.recording.clone();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = receiver.await else {
+                return;
+            };
+            // Only now, and only the part to save: a cancelled dialog copies nothing
+            let Ok(excerpt) = this.update(cx, |view, _| view.recording.excerpt(from, to)) else {
                 return;
             };
             let written = cx
@@ -456,7 +459,7 @@ impl PowerView {
                     async move {
                         let file = std::fs::File::create(&path)?;
                         let mut out = std::io::BufWriter::new(file);
-                        recording.write_csv(from, to, &mut out)?;
+                        excerpt.write_csv(&mut out)?;
                         std::io::Write::flush(&mut out)
                     }
                 })
