@@ -34,6 +34,15 @@ impl Timeline {
     }
 }
 
+/// How a measurement stands, as its writer saw it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Ended {
+    /// Nothing more is recorded: stopped, finished or failed.
+    pub any: bool,
+    /// The device stopped measuring by itself.
+    pub by_device: bool,
+}
+
 /// Turns one connection's power messages into recording samples.
 struct Writer {
     feed: DeviceFeed,
@@ -43,6 +52,8 @@ struct Writer {
     timeline: Arc<Mutex<Timeline>>,
     device: Vec<power::Sample>,
     ended: bool,
+    /// The device stopped measuring by itself (POWER_STOPPED): nothing to stop.
+    device_stopped: bool,
 }
 
 impl Writer {
@@ -83,6 +94,7 @@ impl Writer {
                 }
             }
             Message::Stopped(stopped) => {
+                self.device_stopped = true;
                 let reason = stopped.reason();
                 self.end(if reason == StopReason::StopDuration {
                     Ok(())
@@ -103,13 +115,14 @@ impl Writer {
 }
 
 /// Starts measuring on `session`, with the data going into `feed`.
-/// Returns whether the measurement has ended, for callers that wait on it.
+/// Returns whether the measurement has ended and whether the device ended
+/// it itself, for callers that wait on it.
 pub(super) fn start(
     session: &mut DeviceSession,
     feed: &DeviceFeed,
     timeline: &Arc<Mutex<Timeline>>,
     r: &Reporter,
-) -> Step<Arc<Mutex<bool>>> {
+) -> Step<Arc<Mutex<Ended>>> {
     r.step("Starting the power measurement");
     let info = session.power_info().map_err(unsupported)?;
     let request = StartRequest {
@@ -129,7 +142,7 @@ pub(super) fn start(
     })?;
 
     let offset_s = timeline.lock().unwrap().origin.elapsed().as_secs_f64();
-    let ended = Arc::new(Mutex::new(false));
+    let ended = Arc::new(Mutex::new(Ended::default()));
     let mut writer = Writer {
         feed: feed.clone(),
         converter,
@@ -137,11 +150,15 @@ pub(super) fn start(
         timeline: timeline.clone(),
         device: Vec::new(),
         ended: false,
+        device_stopped: false,
     };
     let flag = ended.clone();
     session.set_power_sink(Some(Box::new(move |message| {
         writer.handle(message);
-        *flag.lock().unwrap() = writer.ended;
+        *flag.lock().unwrap() = Ended {
+            any: writer.ended,
+            by_device: writer.device_stopped,
+        };
     })));
     r.info(format!(
         "Measuring power, one sample every {} µs",
@@ -156,10 +173,11 @@ pub(super) fn record(session: &mut DeviceSession, feed: &DeviceFeed, r: &Reporte
     let timeline = Timeline::new(feed);
     let ended = start(session, feed, &timeline, r)?;
     r.step("Measuring power");
-    while !r.cancelled() && !feed.stopped() && !*ended.lock().unwrap() {
+    while !r.cancelled() && !feed.stopped() && !ended.lock().unwrap().any {
         session.poll(Duration::from_millis(50))?;
     }
-    if !*ended.lock().unwrap() {
+    // A Stop that came with a data frame ended the writer, not the device
+    if !ended.lock().unwrap().by_device {
         session.power_stop()?;
     }
     Ok("Power recording finished".into())
