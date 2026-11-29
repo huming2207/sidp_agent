@@ -853,6 +853,7 @@ impl AppView {
             multiple: false,
             prompt: Some(prompt.into()),
         });
+        let profile = self.state.selected;
         cx.spawn_in(window, async move |this, cx| {
             let path = match receiver.await {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
@@ -870,7 +871,16 @@ impl AppView {
             };
             if let Some(path) = path {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.set_path(field, path, window, cx)
+                    // Chosen for the profile it was asked for, not the one shown now
+                    if this.state.selected == profile {
+                        this.set_path(field, path, window, cx);
+                    } else {
+                        this.add_log(
+                            Level::Warning,
+                            "Another profile was chosen meanwhile; the file was not set",
+                        );
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -1218,7 +1228,10 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| {
                 match stored {
                     Ok(Some((_, secret))) => {
-                        if let Ok(password) = String::from_utf8(secret) {
+                        // One typed while the keychain answered wins
+                        if let Ok(password) = String::from_utf8(secret)
+                            && !this.passwords.contains_key(&path)
+                        {
                             this.passwords.insert(path, password);
                             this.inspect(window, cx);
                         }
