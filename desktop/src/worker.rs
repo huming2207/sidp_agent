@@ -85,7 +85,9 @@ impl Connection {
         session.set_flash_cache(true);
         if let Err(error) = session.login(self.password.as_deref().unwrap_or_default()) {
             if describe::status_code(&error) == Some(manage::STATUS_UNAUTHORIZED) {
-                r.send(Event::LoginRefused);
+                r.send(Event::LoginRefused {
+                    port: self.port.clone(),
+                });
             }
             return Err(error.into());
         }
@@ -223,8 +225,11 @@ pub enum Event {
     },
     /// Fresh network settings and state.
     Network(NetworkSnapshot),
-    /// The device refused the password.
-    LoginRefused,
+    /// The device on `port` refused the password.
+    LoginRefused {
+        /// Its port, as the connection was given it.
+        port: String,
+    },
     /// The operation ended; no events follow.
     Finished(Outcome),
 }

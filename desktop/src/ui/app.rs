@@ -1056,12 +1056,11 @@ impl AppView {
         let was_present = self.selected_port().is_some();
         self.ports = ports;
 
-        // Keep the remembered device; otherwise use the first Soul Injector.
-        if self.selected_port().is_none()
-            && let Some(port) = self.ports.iter().find(|p| p.soul_injector)
-        {
-            self.state.port = Some(port.path.clone());
-            self.save_soon(cx);
+        // Keep the remembered device; otherwise use the first Soul Injector,
+        // once nothing runs: what an operation on the old one reports (a
+        // refused password, its error) must not land on the new one
+        if !self.is_busy() {
+            self.adopt_first_device(cx);
         }
         match self.selected_port() {
             Some(port) if !was_present => {
@@ -1079,6 +1078,16 @@ impl AppView {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// With the remembered device gone, the first Soul Injector plugged in.
+    fn adopt_first_device(&mut self, cx: &mut Context<Self>) {
+        if self.selected_port().is_none()
+            && let Some(port) = self.ports.iter().find(|p| p.soul_injector)
+        {
+            self.state.port = Some(port.path.clone());
+            self.save_soon(cx);
+        }
     }
 
     /// The chosen device, when it is plugged in.
@@ -1431,12 +1440,11 @@ impl AppView {
             Event::Gdb(state) => self.gdb_state = state,
             Event::Network(snapshot) => self.show_network(snapshot, window, cx),
             // Ask again; the failure itself explains why.
-            Event::LoginRefused => {
-                if let Some(path) = self.selected_port().map(|p| p.path.clone()) {
-                    self.passwords.remove(&path);
-                    if let Some(id) = ports::device_id(&path) {
-                        cx.delete_credentials(&credential_url(id)).detach();
-                    }
+            // The device that refused it, not whichever is chosen now
+            Event::LoginRefused { port } => {
+                self.passwords.remove(&port);
+                if let Some(id) = ports::device_id(&port) {
+                    cx.delete_credentials(&credential_url(id)).detach();
                 }
             }
             Event::PowerZero { serial, zero } => {
@@ -1455,19 +1463,29 @@ impl AppView {
         if activity == Some(Activity::Debug) {
             self.end_power_with_debug(cx);
         }
-        let Some(activity) = activity else {
-            return;
-        };
-        match outcome {
-            Outcome::Done(message) if message.is_empty() => {}
-            Outcome::Done(message) => {
-                self.add_log(Level::Success, message.clone());
-                if !matches!(activity, Activity::Debug | Activity::Power) {
-                    window.push_notification(Notification::success(message), cx);
+        if let Some(activity) = activity {
+            match outcome {
+                Outcome::Done(message) if message.is_empty() => {}
+                Outcome::Done(message) => {
+                    self.add_log(Level::Success, message.clone());
+                    if !matches!(activity, Activity::Debug | Activity::Power) {
+                        window.push_notification(Notification::success(message), cx);
+                    }
                 }
+                Outcome::Cancelled => self.add_log(Level::Info, "Stopped"),
+                Outcome::Failed(message) => self.report_failure(activity, message, window, cx),
             }
-            Outcome::Cancelled => self.add_log(Level::Info, "Stopped"),
-            Outcome::Failed(message) => self.report_failure(activity, message, window, cx),
+        }
+        // A device that came while this ran, the one used gone
+        if self.selected_port().is_none() {
+            self.adopt_first_device(cx);
+            if let Some(port) = self.selected_port() {
+                let text = format!("{} connected on {}", port.product, port.path);
+                self.add_log(Level::Info, text);
+                self.device = None;
+                self.device_error = None;
+                self.inspect(window, cx);
+            }
         }
     }
 
