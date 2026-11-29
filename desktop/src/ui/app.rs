@@ -1016,11 +1016,15 @@ impl AppView {
                 let ports = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut ports = ports::list()?;
+                        // Devices on WiFi are listed whether or not USB's can be
+                        let (mut ports, error) = match ports::list() {
+                            Ok(ports) => (ports, None),
+                            Err(error) => (Vec::new(), Some(error)),
+                        };
                         if let Some(listener) = &listener {
                             ports.extend(ports::network(listener));
                         }
-                        Ok(ports)
+                        (ports, error)
                     })
                     .await;
                 if this
@@ -1037,23 +1041,20 @@ impl AppView {
 
     fn on_ports(
         &mut self,
-        ports: Result<Vec<Port>, String>,
+        (ports, error): (Vec<Port>, Option<String>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ports = match ports {
-            Ok(ports) => ports,
-            Err(error) => {
-                if !self.ports.is_empty() {
-                    self.add_log(Level::Warning, format!("Cannot list USB ports: {error}"));
-                }
-                Vec::new()
-            }
-        };
+        if let Some(error) = error
+            && !self.ports.is_empty()
+        {
+            self.add_log(Level::Warning, format!("Cannot list USB ports: {error}"));
+        }
         if ports == self.ports {
             return;
         }
-        let was_present = self.selected_port().is_some();
+        let before = self.selected_port().map(|p| p.serial.clone());
+        let was_present = before.is_some();
         self.ports = ports;
 
         // Keep the remembered device; otherwise use the first Soul Injector,
@@ -1062,12 +1063,19 @@ impl AppView {
         if !self.is_busy() {
             self.adopt_first_device(cx);
         }
+        // Another device on the same port (swapped between two scans) is new
+        let swapped = was_present
+            && self
+                .selected_port()
+                .is_some_and(|p| Some(&p.serial) != before.as_ref());
         match self.selected_port() {
-            Some(port) if !was_present => {
+            Some(port) if !was_present || swapped => {
                 self.add_log(
                     Level::Info,
                     format!("{} connected on {}", port.product, port.path),
                 );
+                self.device = None; // another device's, or none
+                self.device_error = None;
                 self.inspect(window, cx);
             }
             None if was_present => {
@@ -1486,6 +1494,9 @@ impl AppView {
                 self.device_error = None;
                 self.inspect(window, cx);
             }
+        } else if self.device.is_none() && self.device_error.is_none() {
+            // Plugged in while this ran: inspect() waited for it
+            self.inspect(window, cx);
         }
     }
 
