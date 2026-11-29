@@ -14,9 +14,10 @@ pub fn error(error: &session::Error) -> String {
             std::io::ErrorKind::NotFound => "The Soul Injector is no longer connected.".into(),
             std::io::ErrorKind::PermissionDenied => permission_hint(),
             std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe => {
-                "The USB connection to the Soul Injector was lost.".into()
+                "The connection to the Soul Injector was lost.".into()
             }
-            _ => format!("USB connection problem: {io}"),
+            // USB or WiFi: the same errors come from both
+            _ => format!("Connection problem: {io}"),
         },
         session::Error::State(text) => capitalize(text),
     }
@@ -53,7 +54,7 @@ pub fn status(code: i32) -> String {
         2 => "The Soul Injector rejected the request: a file is missing or does not match the job.",
         3 => "This Soul Injector firmware does not support that. Update its firmware.",
         4 => {
-            "The Soul Injector is busy programming a target. Wait for it to finish, or cancel the run."
+            "The target is busy: the Soul Injector is programming it, or a debugger, an agent session or an exclusive trap has it. Wait for it to finish, or stop it."
         }
         5 => "The target did not respond in time.",
         10 => "The target is running.",
@@ -75,6 +76,16 @@ pub fn status(code: i32) -> String {
         }
         sidp_agent::manage::STATUS_LOG_FULL => {
             "The production log on the Soul Injector is full. Pull the log, then try again."
+        }
+        sidp_agent::agent::STATUS_NO_SESSION => "No agent session is open on the Soul Injector.",
+        sidp_agent::agent::STATUS_NO_SCRIPTS => {
+            "The Soul Injector can't run scripts now (no PSRAM, or they failed to start; see its log)."
+        }
+        sidp_agent::agent::STATUS_NEEDS_CORTEX_M => {
+            "The Soul Injector needs a Cortex-M job to know the target. Program one first."
+        }
+        sidp_agent::agent::STATUS_TRAP_ARMED => {
+            "A trap is armed on the Soul Injector. Disarm it first (sidp-agent trap disarm)."
         }
         _ => return format!("The Soul Injector reported error {code}."),
     };
