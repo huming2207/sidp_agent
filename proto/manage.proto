@@ -193,3 +193,55 @@ message NetStatus {
     bool network_session = 5; // SIDP is being served over the network now.
     string device_id = 6;     // Factory WiFi MAC, 12 hex digits: names the device to the agent.
 }
+
+// Storage: STORAGE_INFO (0x0160) and STORAGE_FORMAT (0x0161).
+//
+// The device keeps jobs and the production log on its SD card or, without a
+// usable card, on its internal flash. It looks for the card once, at boot,
+// and uses it when the card is this device's and the internal flash log holds
+// no run the host hasn't acknowledged.
+//
+// STORAGE_FORMAT is accepted over USB only, and not during a run or a debug
+// session, or with a trap armed (STATUS_TRAP_ARMED: disarm it first). The format
+// happens at the next boot: the device restarts after answering, and
+// StorageInfo.last_format says how it went. It erases the card, never the
+// internal flash.
+
+enum StorageMedium {
+    STORAGE_INTERNAL_FLASH = 0;
+    STORAGE_SD_CARD = 1;
+}
+
+enum CardState {
+    CARD_ABSENT = 0;      // No card answered at boot.
+    CARD_READY = 1;       // Set up by this device.
+    CARD_NOT_SET_UP = 2;  // No partition table, another layout, or no readable volume: STORAGE_FORMAT sets it up.
+    CARD_OTHER_PROBE = 3; // Set up by another device.
+    CARD_FAILED = 4;      // Answered, but could not be identified or read; card_error says why.
+}
+
+enum FormatResult {
+    FORMAT_NONE = 0;         // No format was asked for.
+    FORMAT_DONE = 1;
+    FORMAT_FAILED = 2;       // last_format_error says why.
+    FORMAT_CARD_CHANGED = 3; // Another card, or none, was in at the restart: nothing was formatted.
+    FORMAT_INTERRUPTED = 4;  // The device restarted during the format.
+}
+
+message StorageInfo {
+    StorageMedium medium = 1;     // Where jobs and the log are kept this boot.
+    CardState card = 2;
+    int32 card_error = 3;         // esp_err_t of the card step that failed; 0 if none.
+    string card_name = 4;         // Product name from the card's CID, e.g. "SE32G".
+    uint32 card_manufacturer = 5; // CID manufacturer ID.
+    uint32 card_serial = 6;       // CID serial number.
+    uint64 card_bytes = 7;
+    bool flash_log_unacked = 8;   // The internal flash log holds runs the host hasn't acknowledged; a ready card is used from the boot after they are.
+    uint64 format_token = 9;      // For STORAGE_FORMAT: new each boot; 0 when the card can't be formatted.
+    FormatResult last_format = 10; // The last format asked for.
+    int32 last_format_error = 11; // esp_err_t when last_format is FORMAT_FAILED.
+}
+
+message StorageFormatRequest {
+    uint64 token = 1; // StorageInfo.format_token of this boot.
+}

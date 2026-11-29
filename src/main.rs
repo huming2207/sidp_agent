@@ -4,6 +4,7 @@ mod agent_commands;
 mod commands;
 mod network_commands;
 mod power_commands;
+mod storage_commands;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{Connection, DeviceSession, JobSource, TriggerArg};
@@ -117,6 +118,11 @@ enum Command {
     Network {
         #[command(subcommand)]
         command: NetworkCommand,
+    },
+    /// Where the device keeps jobs and the log: its SD card or internal flash.
+    Storage {
+        #[command(subcommand)]
+        command: StorageCommand,
     },
     /// Serve an LLM agent over MCP (stdio): it runs JavaScript on the device
     /// that observes and drives the target. Observing, halting and resuming
@@ -272,6 +278,25 @@ enum NetworkCommand {
     Off {
         #[command(flatten)]
         connection: Connection,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageCommand {
+    /// Show where jobs and the log are kept, and the SD card's state.
+    Show {
+        #[command(flatten)]
+        connection: Connection,
+    },
+    /// Erase the SD card and set it up for this device (USB only). The device
+    /// restarts and formats it while starting; the internal flash is left alone.
+    Format {
+        #[command(flatten)]
+        connection: Connection,
+        /// The card's serial number (from `storage show`), to format without
+        /// being asked to type it.
+        #[arg(long, value_name = "SERIAL")]
+        yes_format: Option<String>,
     },
 }
 
@@ -518,6 +543,13 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 network_commands::Secret::new(new_password, keep_password),
             ),
             NetworkCommand::Off { connection } => network_commands::off(&connection),
+        },
+        Command::Storage { command } => match command {
+            StorageCommand::Show { connection } => storage_commands::show(&connection),
+            StorageCommand::Format {
+                connection,
+                yes_format,
+            } => storage_commands::format(&connection, yes_format),
         },
         Command::Mcp {
             connection,

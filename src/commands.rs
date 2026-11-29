@@ -66,6 +66,11 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Whether the device is reached over the network rather than USB.
+    pub fn is_network(&self) -> bool {
+        self.port.starts_with("ws://") || self.port.starts_with("wss://")
+    }
+
     /// Whether [`Connection::open`] would ask for the device password on stdin.
     pub fn would_ask_password(&self) -> bool {
         self.port.starts_with("ws://")

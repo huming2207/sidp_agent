@@ -49,6 +49,10 @@ pub const NET_CONFIG_SET: u16 = 0x0141;
 pub const NET_STATUS: u16 = 0x0142;
 /// LOGIN opcode: one step of the password login (`login` module).
 pub const LOGIN: u16 = 0x0150;
+/// STORAGE_INFO opcode.
+pub const STORAGE_INFO: u16 = 0x0160;
+/// STORAGE_FORMAT opcode: USB only; the device restarts and formats its SD card.
+pub const STORAGE_FORMAT: u16 = 0x0161;
 
 /// Status returned while the production log must be collected before a run.
 pub const STATUS_LOG_FULL: i32 = 30;

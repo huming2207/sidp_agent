@@ -9,11 +9,12 @@ use crate::login::{
 use crate::manage::proto::{
     AssetBeginRequest, AssetBeginResponse, DeviceInfo, JobCancelRequest, JobRunOnceResponse,
     JobSetRequest, JobStatus, LogAckRequest, LogReadRequest, LogReadResponse, NetConfig, NetStatus,
-    SetTimeRequest, Trigger,
+    SetTimeRequest, StorageFormatRequest, StorageInfo, Trigger,
 };
 use crate::manage::{
     ASSET_BEGIN, ASSET_COMMIT, ASSET_WRITE, DEVICE_INFO, JOB_CANCEL, JOB_GET, JOB_RUN_ONCE,
     JOB_SET, LOG_ACK, LOG_READ, LOGIN, NET_CONFIG_GET, NET_CONFIG_SET, NET_STATUS, SET_TIME,
+    STORAGE_FORMAT, STORAGE_INFO,
 };
 use prost::Message;
 
@@ -122,6 +123,20 @@ impl<T: Transport> Session<T> {
     pub fn net_status(&mut self) -> Result<NetStatus> {
         let payload = self.request(NET_STATUS, Vec::new())?;
         self.decode_response(&payload)
+    }
+
+    /// Where jobs and the log are kept, and the SD card's state.
+    pub fn storage_info(&mut self) -> Result<StorageInfo> {
+        let payload = self.request(STORAGE_INFO, Vec::new())?;
+        self.decode_response(&payload)
+    }
+
+    /// Erases and sets up the SD card: the device restarts after answering and
+    /// formats it while it starts. `token` is this boot's
+    /// [`StorageInfo::format_token`]. USB only.
+    pub fn storage_format(&mut self, token: u64) -> Result<()> {
+        let request = StorageFormatRequest { token };
+        self.empty_request(STORAGE_FORMAT, request.encode_to_vec())
     }
 
     /// Logs in with the device's password; needed before anything else over
