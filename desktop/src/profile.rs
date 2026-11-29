@@ -257,7 +257,8 @@ impl State {
 
     /// Writes the state atomically: a crash never leaves half a file.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
+        // A bare file name's parent is "": create_dir_all("") fails
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;

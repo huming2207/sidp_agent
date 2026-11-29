@@ -267,8 +267,14 @@ mod unix_terminal {
         }
         let preferred = std::env::var("TERMINAL").ok().filter(|t| !t.is_empty());
         if let Some(terminal) = preferred.and_then(|t| find_executable(&t)) {
-            let mut command = Command::new(terminal);
-            command.arg("-e").arg(script);
+            // Not all take -e: a terminal in the list gets its own arguments
+            let name = terminal.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let args = LINUX_TERMINALS
+                .iter()
+                .find(|(known, _)| *known == name)
+                .map_or(&["-e"][..], |(_, args)| *args);
+            let mut command = Command::new(&terminal);
+            command.args(args).arg(script);
             return Ok(command);
         }
         for (name, args) in LINUX_TERMINALS {

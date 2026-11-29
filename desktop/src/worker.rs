@@ -658,7 +658,8 @@ fn pull_log(connection: &Connection, output: &PathBuf, r: &Reporter) -> Step<Str
 
     // The entries must be on disk before the device may overwrite them.
     let write = || -> io::Result<()> {
-        if let Some(dir) = output.parent() {
+        // A bare file name's parent is "": create_dir_all("") fails
+        if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
         let file = OpenOptions::new().create(true).append(true).open(output)?;

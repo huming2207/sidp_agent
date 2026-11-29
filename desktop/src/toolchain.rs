@@ -63,10 +63,18 @@ pub fn version(path: &Path) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // Read as it comes: a full pipe (64 KiB) would block the program, and
+    // waiting for it to exit first would then always time out
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut text);
+        text
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
@@ -74,9 +82,12 @@ pub fn version(path: &Path) -> Option<String> {
                 return None;
             }
         }
+    };
+    let output = reader.join().ok()?;
+    if !status.success() {
+        return None; // not a working GDB
     }
-    let output = child.wait_with_output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&output);
     text.lines()
         .next()
         .map(str::trim)
@@ -104,5 +115,20 @@ mod tests {
             Some("GNU gdb (Arm GNU Toolchain) 14.3")
         );
         assert_eq!(version(&dir.path().join("missing")), None);
+
+        // More output than a pipe holds: read as it comes, not a timeout
+        let chatty = dir.path().join("chatty-gdb");
+        std::fs::write(
+            &chatty,
+            "#!/bin/sh\necho 'GNU gdb 15.1'\nhead -c 200000 /dev/zero | tr '\\0' x\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&chatty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(version(&chatty).as_deref(), Some("GNU gdb 15.1"));
+
+        let failing = dir.path().join("broken-gdb");
+        std::fs::write(&failing, "#!/bin/sh\necho 'GNU gdb 15.1'\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(version(&failing), None);
     }
 }
