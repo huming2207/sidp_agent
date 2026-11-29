@@ -52,6 +52,21 @@ pub fn serve(
     }
 }
 
+/// Connects to the private server and starts copying both ways.
+fn connect_relay(
+    client: &TcpStream,
+    address: std::net::SocketAddr,
+) -> io::Result<(TcpStream, JoinHandle<()>, JoinHandle<()>)> {
+    let upstream = TcpStream::connect(address)?;
+    for stream in [client, &upstream] {
+        stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    }
+    let to_server = pump("gdb-to-server", client.try_clone()?, upstream.try_clone()?)?;
+    let to_gdb = pump("server-to-gdb", upstream.try_clone()?, client.try_clone()?)?;
+    Ok((upstream, to_server, to_gdb))
+}
+
 fn relay(
     client: TcpStream,
     session: DeviceSession,
@@ -68,13 +83,17 @@ fn relay(
             let _ = done_tx.send(classify(result));
         })?;
 
-    let upstream = TcpStream::connect(address)?;
-    for stream in [&client, &upstream] {
-        stream.set_nodelay(true)?;
-        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    }
-    let to_server = pump("gdb-to-server", client.try_clone()?, upstream.try_clone()?)?;
-    let to_gdb = pump("server-to-gdb", upstream.try_clone()?, client.try_clone()?)?;
+    let connected = connect_relay(&client, address);
+    let (upstream, to_server, to_gdb) = match connected {
+        Ok(relay) => relay,
+        Err(error) => {
+            // The server waits for its one client, polling the device: give
+            // it one that leaves at once, so it ends and lets go of it
+            drop(TcpStream::connect(address));
+            let _ = done.recv_timeout(Duration::from_secs(5));
+            return Err(error);
+        }
+    };
 
     let mut stopping = false;
     let end = loop {
