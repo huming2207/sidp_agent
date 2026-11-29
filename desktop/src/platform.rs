@@ -188,7 +188,7 @@ pub fn open_in_terminal(cwd: Option<&Path>, args: &[String]) -> io::Result<()> {
 #[cfg(unix)]
 mod unix_terminal {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::OpenOptionsExt;
 
     /// Terminal emulators tried in order, with the arguments that make them
     /// run a script. `x-terminal-emulator` is the Debian/Ubuntu default.
@@ -207,17 +207,22 @@ mod unix_terminal {
 
     pub fn open(cwd: Option<&Path>, args: &[String]) -> io::Result<()> {
         let script = write_script(cwd, args)?;
-        let mut command = terminal_command(&script)?;
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        let mut child = command.spawn()?;
+        // The script deletes itself once it runs; not started, it never will
+        let child = terminal_command(&script).and_then(|mut command| {
+            if let Some(cwd) = cwd {
+                command.current_dir(cwd);
+            }
+            command.spawn()
+        });
+        let mut child = child.inspect_err(|_| {
+            let _ = std::fs::remove_file(&script);
+        })?;
         // Reap the launcher so it does not linger as a zombie.
         std::thread::spawn(move || child.wait());
         Ok(())
     }
 
-    fn write_script(cwd: Option<&Path>, args: &[String]) -> io::Result<PathBuf> {
+    pub(super) fn write_script(cwd: Option<&Path>, args: &[String]) -> io::Result<PathBuf> {
         let extension = if cfg!(target_os = "macos") {
             // Terminal.app runs .command files.
             "command"
@@ -236,8 +241,14 @@ mod unix_terminal {
         text += &format!("rm -f {}\n", shell_quote(&path.to_string_lossy()));
         text += &command_line(args);
         text += "\nstatus=$?\necho\necho \"[exited with status $status; press Enter to close]\"\nread _\n";
-        std::fs::write(&path, text)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        // New and private from the start: a name in /tmp is guessable, so a
+        // file or link already there must not be followed or written to
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
         Ok(path)
     }
 
@@ -303,6 +314,16 @@ mod tests {
             command_line(&["gdb", "-ex", "target remote 127.0.0.1:3333"]),
             "gdb -ex 'target remote 127.0.0.1:3333'"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_scripts_are_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = unix_terminal::write_script(None, &["true".into()]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
