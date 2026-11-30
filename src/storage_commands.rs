@@ -2,7 +2,7 @@
 //! its SD card.
 use crate::commands::{Connection, read_line};
 use sidp_agent::{
-    manage::proto::{CardState, FormatResult, StorageInfo, StorageMedium},
+    manage::proto::{CardLoss, CardState, FormatResult, StorageInfo, StorageMedium},
     session::Error,
 };
 use std::error::Error as StdError;
@@ -123,7 +123,21 @@ fn print_info(info: &StorageInfo) {
             );
             let text = match state {
                 CardState::CardReady if info.medium() == StorageMedium::StorageSdCard => {
-                    "in use".to_owned()
+                    match info.card_loss() {
+                        CardLoss::LossNone => "in use".to_owned(),
+                        CardLoss::LossRemoved => {
+                            "REMOVED: it doesn't answer; put it back in (runs are refused until then)"
+                                .to_owned()
+                        }
+                        CardLoss::LossOtherCard => {
+                            "ANOTHER CARD is in its place: put the first one back, or restart"
+                                .to_owned()
+                        }
+                        CardLoss::LossWritesLost => {
+                            "back, but writes failed while it was out: restart the Soul Injector"
+                                .to_owned()
+                        }
+                    }
                 }
                 CardState::CardReady if info.flash_log_unacked => {
                     "set up, but the internal flash log holds runs not collected: \

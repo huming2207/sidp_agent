@@ -460,7 +460,8 @@ pub fn device_info(connection: &Connection) -> CommandResult {
     );
     if info.log_full {
         println!(
-            "Log:      runs refused; `sidp-agent log pull`, or restart the device if it still shows LOG ERROR"
+            "Log:      runs refused; `sidp-agent log pull`, or restart the device if it still shows LOG ERROR, \
+             or put its SD card back (`sidp-agent storage show`)"
         );
     } else if info.log_newest_id > info.log_acked_id {
         println!("Log:      has entries not yet pulled");

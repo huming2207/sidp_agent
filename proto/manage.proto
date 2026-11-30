@@ -14,7 +14,7 @@ message DeviceInfo {
     uint32 storage_free_kb = 4;
     uint64 log_newest_id = 5; // Newest production log entry; 0 when empty.
     uint64 log_acked_id = 6;  // Entries up to this ID have been collected.
-    bool log_full = 7;        // Runs are refused: the log needs collecting, or a log write failed (until restart).
+    bool log_full = 7;        // Runs are refused: the log needs collecting, a log write failed (until restart), or the SD card in use doesn't answer.
     string js_version = 8;    // QuickJS-NG version job scripts run on, e.g. "0.18.0"; empty without script support.
     uint32 js_arena_kb = 9;   // Memory a script may use.
     bool js_network = 10;     // Scripts may use esp:ws (Script.network).
@@ -201,6 +201,10 @@ message NetStatus {
 // and uses it when the card is this device's and the internal flash log holds
 // no run the host hasn't acknowledged.
 //
+// While the device uses its card it checks every second that the card still
+// answers. When it doesn't, runs are refused (STATUS_STORAGE_LOST) until the
+// same card answers again; StorageInfo.card_loss says what happened.
+//
 // STORAGE_FORMAT is accepted over USB only, and not during a run or a debug
 // session, or with a trap armed (STATUS_TRAP_ARMED: disarm it first). The format
 // happens at the next boot: the device restarts after answering, and
@@ -218,6 +222,13 @@ enum CardState {
     CARD_NOT_SET_UP = 2;  // No partition table, another layout, or no readable volume: STORAGE_FORMAT sets it up.
     CARD_OTHER_PROBE = 3; // Set up by another device.
     CARD_FAILED = 4;      // Answered, but could not be identified or read; card_error says why.
+}
+
+enum CardLoss {
+    LOSS_NONE = 0;        // The card in use answers, or no card is in use.
+    LOSS_REMOVED = 1;     // The card in use stopped answering: put it back.
+    LOSS_OTHER_CARD = 2;  // Another card answers in its place: put the first one back, or restart.
+    LOSS_WRITES_LOST = 3; // The card is back, but a write failed while it was out: restart.
 }
 
 enum FormatResult {
@@ -240,6 +251,7 @@ message StorageInfo {
     uint64 format_token = 9;      // For STORAGE_FORMAT: new each boot; 0 when the card can't be formatted.
     FormatResult last_format = 10; // The last format asked for.
     int32 last_format_error = 11; // esp_err_t when last_format is FORMAT_FAILED.
+    CardLoss card_loss = 12;      // Whether the card in use was lost since boot.
 }
 
 message StorageFormatRequest {

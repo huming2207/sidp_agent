@@ -58,6 +58,8 @@ pub const STORAGE_FORMAT: u16 = 0x0161;
 pub const STATUS_LOG_FULL: i32 = 30;
 /// Status of every request over the network before the login, and of a failed login.
 pub const STATUS_UNAUTHORIZED: i32 = 31;
+/// Status of a run asked for while the SD card the device uses doesn't answer.
+pub const STATUS_STORAGE_LOST: i32 = 32;
 
 /// Asset name a new job is uploaded under before JOB_SET activates it.
 pub const STAGED_JOB_NAME: &str = "job.pb.new";
@@ -181,6 +183,9 @@ pub fn describe_status(status: i32) -> &'static str {
         crate::agent::STATUS_TRAP_ARMED => "a trap is armed on the device: disarm it first",
         STATUS_UNAUTHORIZED => {
             "login refused: wrong password, or the Soul Injector's password was changed"
+        }
+        STATUS_STORAGE_LOST => {
+            "the Soul Injector's SD card doesn't answer: `sidp-agent storage show` says what to do"
         }
         _ => "device error (see the device log)",
     }
