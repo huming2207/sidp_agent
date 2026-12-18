@@ -1,8 +1,8 @@
 //! Job compiler tests against the Soul Injector example YAML files.
 use prost::Message;
-use sidp_agent::compile::{Compiled, ImageHashes, Sources, compile};
+use sidp_agent::compile::{Compiled, ImageHashes, RunEnds, ScriptRef, Sources, compile};
 use sidp_agent::job::step::Op;
-use sidp_agent::job::{FlashAlgorithm, Job, MAX_STEPS, SchemaVersion, Target};
+use sidp_agent::job::{FlashAlgorithm, Job, MAX_STEPS, RunEnd, SchemaVersion, Target};
 
 const TARGET: &str = include_str!("fixtures/stm32wle5cc.yaml");
 const PRE: &str = include_str!("fixtures/pre_prog.yaml");
@@ -45,6 +45,8 @@ fn compile_with(
         pre_program: pre,
         post_program: post,
         images,
+        script: None,
+        run_end: RunEnds::default(),
     };
     compile(&sources).map_err(|e| e.to_string())
 }
@@ -120,6 +122,12 @@ fn example_target_matches_firmware_parser_rules() {
     assert_eq!(algorithm.flash_end, Some(0x0804_0000));
     assert_eq!(algorithm.page_size, 0x800);
     assert_eq!(algorithm.instructions.len(), 6792);
+    let sectors: Vec<_> = algorithm
+        .sectors
+        .iter()
+        .map(|s| (s.offset, s.size))
+        .collect();
+    assert_eq!(sectors, [(0, 0x800)]);
 
     let pre = job.pre_program.as_ref().unwrap();
     let post = job.post_program.as_ref().unwrap();
@@ -215,6 +223,198 @@ fn rejects_inputs_the_firmware_cannot_hold() {
 
     let no_page_size = TARGET.replace("      page_size: 0x800\n", "");
     assert!(compile_error(&no_page_size, None).contains("page_size"));
+
+    // The firmware refuses these too
+    // Without sectors: the page grid, which only checks the range itself
+    let inverted = TARGET
+        .replace("\n        end: 0x8040000", "\n        end: 0x8000000")
+        .replace(
+            "      sectors:\n        - size: 0x800\n          address: 0x0\n",
+            "",
+        );
+    assert!(!inverted.contains("sectors:"));
+    let e = compile_error(&inverted, None);
+    assert!(e.contains("must be past"), "{e}");
+    let no_chip = ESP32_TARGET.replace("chip: esp32s31", "chip: ''");
+    assert!(error_of(compile_with(&no_chip, None, None, None, &esp32_images())).contains("chip"));
+    let no_baud = ESP32_TARGET.replace("chip: esp32s31", "chip: esp32s31\n    baud: 0");
+    assert!(error_of(compile_with(&no_baud, None, None, None, &esp32_images())).contains("baud"));
     let wide_address = TARGET.replace("load_address: 0x20000020", "load_address: 0x120000020");
     assert!(compile_error(&wide_address, None).contains("32 bits"));
+}
+
+const WL_SECTORS: &str = "      sectors:\n        - size: 0x800\n          address: 0x0\n";
+
+/// The fixture with its sector list replaced (the flash is 0x40000 long).
+fn with_sectors(list: &str) -> String {
+    assert!(TARGET.contains(WL_SECTORS));
+    TARGET.replace(WL_SECTORS, list)
+}
+
+#[test]
+fn flash_sectors_are_carried_and_checked() {
+    // STM32F4 style: 4 x 16 KB, 1 x 64 KB, then 128 KB sectors (here up to 256 KB).
+    let f4 = with_sectors(
+        "      sectors:\n        - { size: 0x4000, address: 0x0 }\n        \
+         - { size: 0x10000, address: 0x10000 }\n        - { size: 0x20000, address: 0x20000 }\n",
+    );
+    let job = compile_target(&f4, None, None).unwrap().job;
+    let sectors: Vec<_> = algorithm_of(&job)
+        .sectors
+        .iter()
+        .map(|s| (s.offset, s.size))
+        .collect();
+    assert_eq!(
+        sectors,
+        [(0, 0x4000), (0x10000, 0x10000), (0x20000, 0x20000)]
+    );
+
+    // No list: uniform page_size sectors on the device.
+    let none = with_sectors("");
+    assert!(
+        algorithm_of(&compile_target(&none, None, None).unwrap().job)
+            .sectors
+            .is_empty()
+    );
+
+    for (bad, why) in [
+        (
+            "      sectors:\n        - { size: 0x800, address: 0x800 }\n",
+            "first not at 0",
+        ),
+        (
+            "      sectors:\n        - { size: 0x0, address: 0x0 }\n",
+            "size 0",
+        ),
+        (
+            "      sectors:\n        - { size: 0x3000, address: 0x0 }\n",
+            "not whole up to the end",
+        ),
+        (
+            "      sectors:\n        - { size: 0x4000, address: 0x0 }\n        - { size: 0x800, address: 0x2000 }\n",
+            "first range not whole sectors",
+        ),
+        (
+            "      sectors:\n        - { size: 0x800, address: 0x0 }\n        - { size: 0x800, address: 0x0 }\n",
+            "not ascending",
+        ),
+        (
+            "      sectors:\n        - { size: 0x80000, address: 0x0 }\n",
+            "bigger than the flash",
+        ),
+    ] {
+        let e = compile_error(&with_sectors(bad), None);
+        assert!(e.contains("flash sectors"), "{why}: {e}");
+    }
+    let many: String = (0..17)
+        .map(|i| format!("        - {{ size: 0x800, address: {:#x} }}\n", i * 0x800))
+        .collect();
+    let e = compile_error(&with_sectors(&format!("      sectors:\n{many}")), None);
+    assert!(e.contains("sector ranges"), "{e}");
+}
+
+fn compile_script(
+    pre: Option<&str>,
+    asset: &str,
+    sha256: Option<[u8; 32]>,
+) -> Result<Compiled, String> {
+    let images = image_hashes(&[("firmware.bin", FIRMWARE_HASH)]);
+    let sources = Sources {
+        name: None,
+        target: TARGET,
+        variant: None,
+        pre_program: pre,
+        post_program: None,
+        images: &images,
+        script: Some(ScriptRef {
+            asset,
+            sha256,
+            hook_timeout_ms: 5000,
+            network: true,
+        }),
+        run_end: RunEnds::default(),
+    };
+    compile(&sources).map_err(|e| e.to_string())
+}
+
+#[test]
+fn script_job_carries_the_script() {
+    let job = compile_script(None, "rdp.qbc", Some([0x33; 32]))
+        .unwrap()
+        .job;
+    let script = job.script.as_ref().unwrap();
+    assert_eq!(script.asset, "rdp.qbc");
+    assert_eq!(script.sha256, [0x33; 32]);
+    assert_eq!(script.hook_timeout_ms, 5000);
+    assert!(script.network);
+    assert!(job.pre_program.is_none() && job.post_program.is_none());
+    assert_eq!(Job::decode(job.encode_to_vec().as_slice()).unwrap(), job);
+
+    let unpinned = compile_script(None, "rdp.qbc", None).unwrap().job;
+    assert!(unpinned.script.unwrap().sha256.is_empty());
+}
+
+#[test]
+fn script_excludes_procedures_and_image_names() {
+    let both = error_of(compile_script(Some(PRE), "rdp.qbc", None));
+    assert!(both.contains("not both"), "{both}");
+    // The Cortex-M job's firmware image has this name
+    let clash = error_of(compile_script(None, "firmware.bin", None));
+    assert!(clash.contains("reserved"), "{clash}");
+    let bad = error_of(compile_script(None, "RDP.qbc", None));
+    assert!(bad.contains("not a valid device file name"), "{bad}");
+}
+
+fn compile_run_end(
+    target: &str,
+    images: &ImageHashes,
+    run_end: RunEnds,
+) -> Result<Compiled, String> {
+    let sources = Sources {
+        name: None,
+        target,
+        variant: None,
+        pre_program: None,
+        post_program: None,
+        images,
+        script: None,
+        run_end,
+    };
+    compile(&sources).map_err(|e| e.to_string())
+}
+
+#[test]
+fn run_end_defaults_to_the_device_choice() {
+    let images = image_hashes(&[("firmware.bin", FIRMWARE_HASH)]);
+    let job = compile_run_end(TARGET, &images, RunEnds::default())
+        .unwrap()
+        .job;
+    // 0 on the wire: the device resets after a pass and leaves a failure as it is.
+    assert_eq!(job.on_pass, RunEnd::Default as i32);
+    assert_eq!(job.on_fail, RunEnd::Default as i32);
+    assert_eq!(RunEnd::Default as i32, 0);
+}
+
+#[test]
+fn run_end_is_carried_for_cortex_m() {
+    let images = image_hashes(&[("firmware.bin", FIRMWARE_HASH)]);
+    let run_end = RunEnds {
+        on_pass: RunEnd::Resume,
+        on_fail: RunEnd::Reset,
+    };
+    let job = compile_run_end(TARGET, &images, run_end).unwrap().job;
+    let decoded = Job::decode(job.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.on_pass(), RunEnd::Resume);
+    assert_eq!(decoded.on_fail(), RunEnd::Reset);
+}
+
+#[test]
+fn run_end_is_refused_for_esp32() {
+    let run_end = RunEnds {
+        on_pass: RunEnd::Default,
+        on_fail: RunEnd::AsIs,
+    };
+    let error = error_of(compile_run_end(ESP32_TARGET, &esp32_images(), run_end));
+    assert!(error.contains("ESP32"), "{error}");
+    assert!(compile_run_end(ESP32_TARGET, &esp32_images(), RunEnds::default()).is_ok());
 }

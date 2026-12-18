@@ -16,10 +16,10 @@ use gdbstub::{
     },
 };
 impl<T: Transport> SingleThreadResume for Adapter<T> {
-    fn resume(&mut self, signal: Option<Signal>) -> Result<(), Error> {
-        if signal.is_some() {
-            return Err(Error::State("signal delivery is unsupported"));
-        }
+    /// A Cortex-M has no signals to deliver: the one GDB passes on is ignored.
+    /// GDB passes SIGSEGV by default, so `continue` after a fault (reported
+    /// as SIGSEGV) comes with it, and refusing ended the GDB session.
+    fn resume(&mut self, _signal: Option<Signal>) -> Result<(), Error> {
         self.session.run(false)
     }
     fn support_single_step(&mut self) -> Option<SingleThreadSingleStepOps<'_, Self>> {
@@ -30,10 +30,8 @@ impl<T: Transport> SingleThreadResume for Adapter<T> {
     }
 }
 impl<T: Transport> SingleThreadSingleStep for Adapter<T> {
-    fn step(&mut self, signal: Option<Signal>) -> Result<(), Error> {
-        if signal.is_some() {
-            return Err(Error::State("signal delivery is unsupported"));
-        }
+    /// The signal is ignored, as in resume().
+    fn step(&mut self, _signal: Option<Signal>) -> Result<(), Error> {
         self.session.run(true)
     }
 }

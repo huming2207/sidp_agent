@@ -258,10 +258,12 @@ impl AppView {
             ));
 
         let job_text: SharedString = if job.has_job {
-            let trigger = if job.trigger == Trigger::AutoOnDetect as i32 {
-                " · programs on plug-in"
-            } else {
-                ""
+            let trigger = match Trigger::try_from(job.trigger) {
+                Ok(Trigger::Manual) => "",
+                Ok(Trigger::DetectFalling) => " · programs on plug-in",
+                Ok(Trigger::DetectRising) => " · programs when the detect input rises",
+                Ok(Trigger::DetectSwd) => " · programs when a target answers on SWD",
+                Err(_) => " · programs on its own",
             };
             format!("{}{trigger}", job.name).into()
         } else {

@@ -9,6 +9,7 @@ WebSocket and graphical UI support are outside this first milestone.
 ## Development
 
 ```sh
+git submodule update --init   # qjsc/quickjs, for job scripts
 cargo test
 cargo doc --no-deps --open
 ```
@@ -48,7 +49,7 @@ does not already have, and activates the job:
 ```sh
 cargo run -- job push --port /dev/ttyACM0 \
     --target target.yaml --pre pre_prog.yaml --post post_prog.yaml \
-    --image firmware.bin=build/app.bin [--name line-a] [--auto]
+    --image firmware.bin=build/app.bin [--name line-a] [--trigger falling|rising|swd|manual]
 cargo run -- job run --port /dev/ttyACM0 --wait    # one run, waits for the result
 cargo run -- job status --port /dev/ttyACM0
 cargo run -- job cancel --port /dev/ttyACM0
@@ -59,15 +60,105 @@ cargo run -- asset push --port /dev/ttyACM0 build/app.bin --name firmware.bin
 `--image NAME=FILE` gives each image the job programs: `firmware.bin` for
 Cortex-M targets, and for ESP32 targets every `images[].path` in
 `target.yaml`, which must be `/data/<NAME>`. The job pins each image's SHA-256
-and the device refuses to run with any other image. `--auto` also runs the job
-whenever a target is plugged in; otherwise it runs only on `job run`. A device
+and the device refuses to run with any other image. `--trigger` says what
+else starts a run: `falling` (the default) or `rising`, an edge on the detect
+input (the adaptor's button pulls it to GND); `swd`, a target starting to
+answer on SWD (probed every 0.5 s, again only after it went away); `manual`,
+only `job run`. A device
 busy programming answers `STATUS_BUSY` to anything that would change the job
-or its files.
+or its files, and one whose armed trap has the target answers "a trap is
+armed" (status 43): disarm, push, arm again.
+
+`--on-pass` and `--on-fail` (`reset`, `resume` or `as-is`) say how a
+Cortex-M run leaves the target. By default a passed run resets it, so the new
+firmware boots, and a failed or cancelled one leaves it as it is (pins
+released, a halted core stays halted) for a look with `agent`/GDB. `reset` and
+`resume` also clear the vector catch and turn the target's debug off, so a
+`BKPT` in the firmware faults instead of halting it with nobody attached.
+`reset` catches the reset at its vector first, so no firmware runs with debug
+on. ESP32 targets are always reset into their application, and the options
+are refused for them. Debug bits the job script sets in the target's own
+registers (STM32 `DBGMCU`) survive a reset: the script clears them itself.
 
 `compile` writes the same job to a file without a device (`-o job.pb`). Use
 `--variant NAME` when `target.yaml` lists several variants. The compiler
 applies the checks the firmware parser used to make and the device's fixed
 size limits, so errors are reported on the host.
+
+## Job scripts
+
+A job can run a JavaScript script instead of the pre/post procedures (Soul
+Injector's `docs/en/job-scripts.md`). The device doesn't parse JavaScript:
+the agent compiles the script to QuickJS-NG bytecode and uploads it with the
+job.
+
+```sh
+cargo run -- job push --port /dev/ttyACM0 --target target.yaml \
+    --script stm32wl-rdp.js --image firmware.bin=build/app.bin \
+    [--script-name rdp.qbc] [--hook-timeout-ms 60000] [--script-unpinned]
+```
+
+Syntax errors are reported here, with the line. Bundle local imports into one
+file first (esbuild, `bun build`); `si:*` imports are left to the device. A
+`.qbc` file from esp-quickjs-ng's `tools/qjs_esp_bc.py` is sent as it is.
+
+The device stores the script as `<file name>.qbc` and the job pins its
+SHA-256; `--script-unpinned` leaves the hash out, so `asset push` can replace
+the script without a new job. `--script-strip debug` drops line numbers from
+the bytecode, `none` keeps the source text (default `source`: line numbers
+only). `--script-network` lets the script use `esp:ws`, when the firmware is
+built with `CONFIG_SI_JS_NETWORK`.
+
+QuickJS-NG only loads bytecode of its own release and doesn't check it, so
+`qjsc/` (the `sidp-qjsc` crate) builds the QuickJS-NG release the firmware
+runs, from the `qjsc/quickjs` submodule. Before sending a script the agent
+compares it with the version in `device info`, and refuses a mismatch. Move
+the submodule together with the firmware's `components/esp-quickjs-ng/quickjs`,
+and remake `qjsc/tests/fixtures/*.qbc` with `qjs_esp_bc.py`.
+
+`compile --script` writes the compiled script next to the job file.
+
+## Agent sessions (MCP)
+
+`sidp-agent mcp` is an MCP server on stdio that lets an LLM agent watch and
+drive a Cortex-M target: it compiles the agent's JavaScript (an eval or an ES
+module) and runs it on the device, which keeps watches on the target (faults,
+halts, lockups, resets), applies a reflex at once and keeps snapshots for the
+agent to read. Soul Injector's `docs/en/agent-sessions.md` explains it for
+users and sidp_client's `docs/sidp-agent.md` the protocol.
+
+```sh
+claude mcp add soul-injector -- sidp-agent mcp --port /dev/ttyACM0 \
+    [--allow-write] [--allow-flash] [--allow-reset] \
+    [--session-end asis|resume|reset] [--elf build/app.elf]
+```
+
+Observing, halting and resuming are always allowed; writes, flash and reset
+need the flags, and the device enforces them. The agent reads `si://guide`
+and `si://api.d.ts` (`src/mcp/guide.md`, `src/mcp/api.d.ts`), as resources or
+through the `read_docs` tool for clients that don't let it read resources, and calls the
+tools in `src/mcp/tools.rs`. Eval scripts are compiled with
+`sidp_qjsc::compile_eval`, a global script with top-level await.
+
+For trying scripts by hand:
+
+```sh
+sidp-agent agent eval --port /dev/ttyACM0 "target.read32(0xE000ED00).toString(16)"
+sidp-agent agent run --port /dev/ttyACM0 watch-faults.js --seconds 60 --elf build/app.elf
+```
+
+`agent run` prints the session's events as JSON lines, and `{"kind":"missed","count":N}` when the device overwrote N events before they were read (it keeps the last 64).
+
+For bugs that take days, a trap keeps a module running on the device with no
+computer attached and records incidents to its flash (MCP: `arm_trap`,
+`trap_status`, `list_incidents`, `get_incident`):
+
+```sh
+sidp-agent trap arm hunt.js --name hunt --port /dev/ttyACM0 [--mode yield|exclusive]
+sidp-agent incident list --port /dev/ttyACM0
+sidp-agent incident show 12 --elf build/app.elf --port /dev/ttyACM0
+sidp-agent trap disarm --port /dev/ttyACM0
+```
 
 ## Production log
 
@@ -79,7 +170,8 @@ cargo run -- log pull --port /dev/ttyACM0 --output production.jsonl [--no-ack]
 
 New entries are appended as JSON Lines (`device`, `id`, `boot`, `uptime_us`,
 `utc_ms`, `type`, and for runs `run_id`, `outcome`, `failed_stage`,
-`duration_ms`, `trigger`, `job_name`, `job_sha256`, `error_code`), synced to
+`duration_ms`, `trigger`, `job_name`, `job_sha256`, `error_code`, and for
+script jobs `script_sha256`, `script_pinned` and the script's `results`), synced to
 disk, and only then acknowledged so the device may reuse the space. `log pull`,
 `job push` and `job run` first set the device clock, which gives entries their
 `utc_ms`. The time comes from an NTP server (`--ntp-server`, default
@@ -201,7 +293,7 @@ arm-none-eabi-gdb firmware.elf
 
 `debug` takes the same job options as `job push` and fails before attaching if
 the run does not pass. It sets the job's trigger to manual, so use `job push
---auto` afterwards to re-arm a job that runs when a target is plugged in. Both
+--trigger ...` afterwards to re-arm automatic runs. Both
 `debug` and `gdb` accept `--connect-under-reset`, which holds the target in
 reset while connecting and stops it before its first instruction. Use it for
 firmware that sleeps or reuses the SWD pins soon after boot.

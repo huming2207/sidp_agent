@@ -42,6 +42,8 @@ pub type DeviceSession = Session<Box<dyn Transport + Send>>;
 
 /// How often a programming run is polled.
 const RUN_POLL: Duration = Duration::from_millis(500);
+/// How long a cancelled run may take to end: a flash erase in progress finishes first.
+const CANCEL_WAIT: Duration = Duration::from_secs(60);
 /// How long to wait for each NTP server address.
 const NTP_TIMEOUT: Duration = Duration::from_secs(2);
 /// USB line coding; the CDC link ignores it, the CLI uses the same value.
@@ -83,7 +85,9 @@ impl Connection {
         session.set_flash_cache(true);
         if let Err(error) = session.login(self.password.as_deref().unwrap_or_default()) {
             if describe::status_code(&error) == Some(manage::STATUS_UNAUTHORIZED) {
-                r.send(Event::LoginRefused);
+                r.send(Event::LoginRefused {
+                    port: self.port.clone(),
+                });
             }
             return Err(error.into());
         }
@@ -221,8 +225,11 @@ pub enum Event {
     },
     /// Fresh network settings and state.
     Network(NetworkSnapshot),
-    /// The device refused the password.
-    LoginRefused,
+    /// The device on `port` refused the password.
+    LoginRefused {
+        /// Its port, as the connection was given it.
+        port: String,
+    },
     /// The operation ended; no events follow.
     Finished(Outcome),
 }
@@ -375,8 +382,14 @@ fn run(connection: &Connection, operation: Operation, r: &Reporter) -> Step<Stri
         Operation::Program { job, auto } => {
             let mut session = open(connection, r)?;
             set_device_time(&mut session, connection, r);
-            push_job(&mut session, &job, trigger(auto), r)?;
+            // Manual for this run: an armed trigger (a held button, a target
+            // answering on SWD) could start one first, and ours would be refused
+            push_job(&mut session, &job, Trigger::Manual, r)?;
             let result = run_once(&mut session, r)?;
+            if auto {
+                // The active job's hash again: only the trigger changes
+                session.job_set(&manage::sha256(&job.bytes), trigger(auto))?;
+            }
             snapshot(&mut session, connection, r)?;
             finish_run(&result)
         }
@@ -455,9 +468,11 @@ fn start_debug_power(
     }
 }
 
+/// The profile's "program on plug-in": the detect input falling, as the
+/// adaptor's button and harnesses pull it (the old AUTO_ON_DETECT's value).
 fn trigger(auto: bool) -> Trigger {
     if auto {
-        Trigger::AutoOnDetect
+        Trigger::DetectFalling
     } else {
         Trigger::Manual
     }
@@ -584,26 +599,38 @@ fn run_once(session: &mut DeviceSession, r: &Reporter) -> Step<RunResult> {
     r.step("Programming the target");
     let run_id = session.job_run_once()?;
     let started = Instant::now();
-    let mut cancel_sent = false;
+    let mut cancel_sent = None;
     loop {
-        if r.cancelled() && !cancel_sent {
+        if r.cancelled() && cancel_sent.is_none() {
             session.job_cancel(run_id)?;
-            cancel_sent = true;
+            cancel_sent = Some(Instant::now());
             r.info("Stopping the run…");
         }
         let status = session.job_get()?;
-        // The result appears before the device has written its log entry.
-        if status.current_run_id == 0
-            && let Some(result) = status.last_result
-            && result.run_id == run_id
-        {
-            return Ok(result);
+        // The result appears before the device has written its log entry,
+        // and only the last one is kept (as manage::wait_for_run)
+        if let Some(result) = status.last_result {
+            if result.run_id == run_id && status.current_run_id != run_id {
+                return Ok(result);
+            }
+            if result.run_id > run_id {
+                return Err(Stop::Failed(
+                    "Another run replaced this one's result before it was read; the \
+                     production log has it."
+                        .into(),
+                ));
+            }
+        }
+        if cancel_sent.is_some_and(|at: Instant| at.elapsed() > CANCEL_WAIT) {
+            return Err(Stop::Failed(
+                "The run did not stop when asked; restart the Soul Injector.".into(),
+            ));
         }
         r.send(Event::Step(format!(
             "Programming the target ({} s)",
             started.elapsed().as_secs()
         )));
-        std::thread::sleep(RUN_POLL);
+        r.pause(RUN_POLL); // a cancel is sent at once, not after the poll
     }
 }
 
@@ -631,7 +658,8 @@ fn pull_log(connection: &Connection, output: &PathBuf, r: &Reporter) -> Step<Str
 
     // The entries must be on disk before the device may overwrite them.
     let write = || -> io::Result<()> {
-        if let Some(dir) = output.parent() {
+        // A bare file name's parent is "": create_dir_all("") fails
+        if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
         let file = OpenOptions::new().create(true).append(true).open(output)?;

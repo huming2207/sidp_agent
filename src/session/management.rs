@@ -9,11 +9,12 @@ use crate::login::{
 use crate::manage::proto::{
     AssetBeginRequest, AssetBeginResponse, DeviceInfo, JobCancelRequest, JobRunOnceResponse,
     JobSetRequest, JobStatus, LogAckRequest, LogReadRequest, LogReadResponse, NetConfig, NetStatus,
-    SetTimeRequest, Trigger,
+    SetTimeRequest, StorageFormatRequest, StorageInfo, Trigger,
 };
 use crate::manage::{
     ASSET_BEGIN, ASSET_COMMIT, ASSET_WRITE, DEVICE_INFO, JOB_CANCEL, JOB_GET, JOB_RUN_ONCE,
     JOB_SET, LOG_ACK, LOG_READ, LOGIN, NET_CONFIG_GET, NET_CONFIG_SET, NET_STATUS, SET_TIME,
+    STORAGE_FORMAT, STORAGE_INFO,
 };
 use prost::Message;
 
@@ -124,6 +125,20 @@ impl<T: Transport> Session<T> {
         self.decode_response(&payload)
     }
 
+    /// Where jobs and the log are kept, and the SD card's state.
+    pub fn storage_info(&mut self) -> Result<StorageInfo> {
+        let payload = self.request(STORAGE_INFO, Vec::new())?;
+        self.decode_response(&payload)
+    }
+
+    /// Erases and sets up the SD card: the device restarts after answering and
+    /// formats it while it starts. `token` is this boot's
+    /// [`StorageInfo::format_token`]. USB only.
+    pub fn storage_format(&mut self, token: u64) -> Result<()> {
+        let request = StorageFormatRequest { token };
+        self.empty_request(STORAGE_FORMAT, request.encode_to_vec())
+    }
+
     /// Logs in with the device's password; needed before anything else over
     /// the network. Fails with STATUS_UNAUTHORIZED for a wrong password, and
     /// with a state error when the device cannot prove it knows the password.
@@ -137,7 +152,7 @@ impl<T: Transport> Session<T> {
             }),
             ..Default::default()
         };
-        let reply = self.login_step(start)?;
+        let reply = self.login_step(start, 1)?;
         let Some(challenge) = reply.sr0.filter(|r| r.status == 0) else {
             return self.wire_error(invalid("malformed login response"));
         };
@@ -154,16 +169,22 @@ impl<T: Transport> Session<T> {
             }),
             ..Default::default()
         };
-        let reply = self.login_step(finish)?;
+        let reply = self.login_step(finish, 3)?;
         match reply.sr1 {
             Some(answer) if answer.status == 0 && answer.device_proof == device_proof => Ok(()),
-            _ => Err(Error::State(
-                "the Soul Injector could not prove it knows the password; it may not be yours",
-            )),
+            _ => {
+                // Not a device that knows the password: nothing more goes to it
+                self.close();
+                Err(Error::State(
+                    "the Soul Injector could not prove it knows the password; it may not be yours",
+                ))
+            }
         }
     }
 
-    fn login_step(&mut self, payload: Sec2Payload) -> Result<Sec2Payload> {
+    /// One login round trip; `answer` is the reply's message type
+    /// (protocomm security 2: response 0 is 1, response 1 is 3).
+    fn login_step(&mut self, payload: Sec2Payload, answer: i32) -> Result<Sec2Payload> {
         let request = SessionData {
             sec_ver: 2,
             sec2: Some(payload),
@@ -171,8 +192,8 @@ impl<T: Transport> Session<T> {
         let reply = self.request(LOGIN, request.encode_to_vec())?;
         let reply: SessionData = self.decode_response(&reply)?;
         match reply.sec2 {
-            Some(payload) => Ok(payload),
-            None => self.wire_error(invalid("malformed login response")),
+            Some(payload) if reply.sec_ver == 2 && payload.msg == answer => Ok(payload),
+            _ => self.wire_error(invalid("malformed login response")),
         }
     }
 }

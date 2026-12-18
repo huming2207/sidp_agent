@@ -88,6 +88,10 @@ fn parse_response(packet: &[u8], nonce: u64, round_trip: Duration) -> io::Result
     if timestamp(packet, 24) != nonce {
         return Err(invalid("reply does not match the request"));
     }
+    // RFC 4330 section 5: a zero transmit time is no time (it would read as 2036)
+    if timestamp(packet, 40) == 0 {
+        return Err(invalid("reply has no transmit time"));
+    }
 
     // Half of the network delay passed after the server sent its reply.
     let received = ntp_to_unix_ms(timestamp(packet, 32))?;
@@ -176,5 +180,8 @@ mod tests {
         let mut client = good;
         client[0] = CLIENT_HEADER;
         assert!(parse_response(&client, NONCE, round_trip).is_err());
+
+        let no_time = reply(SECONDS << 32, 0);
+        assert!(parse_response(&no_time, NONCE, round_trip).is_err());
     }
 }

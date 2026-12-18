@@ -4,7 +4,7 @@
 use super::*;
 use crate::power::{
     Converter, DataFrame, POWER_INFO, POWER_START, POWER_STOP, PowerInfo, Range, StartRequest,
-    StartResponse, StopResponse, Zero,
+    StartResponse, StopResponse, Stopped, Zero,
 };
 use prost::Message as _;
 use std::sync::mpsc;
@@ -15,6 +15,8 @@ const ZERO_AVERAGES: u32 = 4;
 /// Largest believable open-output current per range; more means something is connected.
 const ZERO_LIMIT_A: [f64; power::RANGE_COUNT] = [30e-6, 60e-6, 300e-6];
 const ZERO_MIN_SAMPLES: usize = 20;
+/// After POWER_STOP's answer, how long data frames sent before it may still come.
+const LATE_FRAMES: Duration = Duration::from_millis(200);
 
 impl<T: Transport> Session<T> {
     /// Ranges, conversion constants and accepted settings of the device's profiler.
@@ -61,9 +63,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<Zero> {
         let (sender, receiver) = mpsc::channel();
         self.power_sink = Some(Box::new(move |message| {
-            if let power::Message::Data(frame) = message {
-                let _ = sender.send(frame);
-            }
+            let _ = sender.send(message);
         }));
 
         let mut zero = Zero::default();
@@ -75,18 +75,44 @@ impl<T: Transport> Session<T> {
                 duration_ms: 0,
             };
             let start = self.power_start(&request)?;
+            let mut frames = Vec::new();
             let deadline = Instant::now() + settle + measure;
             while Instant::now() < deadline {
                 self.poll(Duration::from_millis(50))?;
+                if let Some(stopped) = take_frames(&receiver, &mut frames) {
+                    // The device stopped by itself (no supply, a sensor or the
+                    // range switches failed): there is nothing more to wait for
+                    return Err(Error::State(power::describe_stop(stopped.reason())));
+                }
             }
             self.power_stop()?;
-
-            let frames: Vec<DataFrame> = receiver.try_iter().collect();
+            // Frames sent before the stop may come after its answer: they are
+            // this range's, not the next one's
+            let deadline = Instant::now() + LATE_FRAMES;
+            while Instant::now() < deadline {
+                self.poll(Duration::from_millis(20))?;
+            }
+            take_frames(&receiver, &mut frames);
             zero.amps_per_volt[range as usize] =
                 average_zero(info, &start, &frames, range, settle)?;
         }
         Ok(zero)
     }
+}
+
+/// Moves the data frames that came in to `frames`; the device's own stop, if it sent one.
+fn take_frames(
+    receiver: &mpsc::Receiver<power::Message>,
+    frames: &mut Vec<DataFrame>,
+) -> Option<Stopped> {
+    let mut stopped = None;
+    for message in receiver.try_iter() {
+        match message {
+            power::Message::Data(frame) => frames.push(frame),
+            power::Message::Stopped(s) => stopped = Some(s),
+        }
+    }
+    stopped
 }
 
 /// Open-output current per volt of VPP_INPUT in `range`, from its samples after `settle`.

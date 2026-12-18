@@ -11,14 +11,14 @@
 //! One thread per connection reads from it. Writes go straight to the other
 //! side's socket, one whole WebSocket frame at a time under that socket's lock,
 //! so forwarding adds no polling delay.
-use crate::transport::bind;
+use crate::transport::{bind, websocket_config};
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -35,6 +35,9 @@ pub const DEVICE_HEADER: &str = "X-SIDP-Device";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A device pings every 10 s; one silent this long is gone.
 const DEVICE_SILENCE: Duration = Duration::from_secs(30);
+/// Connections served at once (each has a thread); more are closed at once.
+/// Devices, the users of them, and handshakes in progress.
+const MAX_CONNECTIONS: usize = 64;
 
 /// What the listener reports as devices come and go.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +78,12 @@ type EventSink = Box<dyn Fn(Event) + Send + Sync>;
 
 struct State {
     devices: Mutex<HashMap<String, Slot>>,
+    /// Held from a device's arrival or departure in `devices` until it is
+    /// announced, so the events come in the order the changes happened (a
+    /// device connecting again while its old connection ends).
+    announcing: Mutex<()>,
     next_id: AtomicU64,
+    connections: AtomicUsize,
     events: EventSink,
 }
 
@@ -85,16 +93,19 @@ struct Slot {
     peer: SocketAddr,
     writer: Arc<Writer>,
     user: Option<User>,
-    /// A user left with a session open; the device was told "close" and has
-    /// not answered "closed". Nobody else may open a session until it does:
-    /// the target is still being cleaned up, and the device's "closed" would
-    /// otherwise reach the next user as the answer to its "open".
+    /// A user left with a session open (the device was told "close" and has
+    /// not answered "closed"), or with its "open" not answered yet. Nobody
+    /// else may open a session until the device answers: the target is still
+    /// being cleaned up, and the answer would otherwise reach the next user
+    /// as the answer to its own "open".
     cleaning_up: bool,
 }
 
 struct User {
     connection: u64,
     writer: Arc<Writer>,
+    /// It sent "open" and the device hasn't answered "ready" or "busy" yet.
+    opening: bool,
     /// The device answered "ready" and has not sent "closed".
     session: bool,
 }
@@ -110,7 +121,9 @@ impl Listener {
         let address = listener.local_addr()?;
         let state = Arc::new(State {
             devices: Mutex::new(HashMap::new()),
+            announcing: Mutex::new(()),
             next_id: AtomicU64::new(1),
+            connections: AtomicUsize::new(0),
             events: Box::new(events),
         });
         let shared = state.clone();
@@ -146,14 +159,28 @@ pub fn is_device_id(id: &str) -> bool {
     id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
 }
 
+/// One of the MAX_CONNECTIONS; given back when the connection's thread ends
+/// (or never starts), panicking or not.
+struct ConnectionSlot(Arc<State>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn accept_loop(listener: TcpListener, state: Arc<State>) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let state = state.clone();
+        if state.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+            state.connections.fetch_sub(1, Ordering::Relaxed);
+            continue; // dropped: closed
+        }
+        let slot = ConnectionSlot(state.clone());
         let _ = thread::Builder::new()
             .name("sidp-connection".into())
             .spawn(move || {
-                let _ = serve(&state, stream);
+                let _ = serve(&slot.0, stream);
             });
     }
 }
@@ -218,12 +245,14 @@ fn serve(state: &State, stream: TcpStream) -> io::Result<()> {
         slot.user = Some(User {
             connection,
             writer: writer.clone(),
+            opening: false,
             session: false,
         });
         who = Some(Peer::User(id.to_owned()));
         Ok(response)
     };
-    let socket = match tungstenite::accept_hdr(duplex, check) {
+    let socket = match tungstenite::accept_hdr_with_config(duplex, check, Some(websocket_config()))
+    {
         Ok(socket) => socket,
         Err(_) => {
             // A user attached during the handshake, which then failed.
@@ -253,6 +282,7 @@ fn serve_device(
         .get_mut()
         .read
         .set_read_timeout(Some(DEVICE_SILENCE))?;
+    let announcing = state.announcing.lock().unwrap();
     let replaced = state.devices.lock().unwrap().insert(
         id.clone(),
         Slot {
@@ -274,6 +304,7 @@ fn serve_device(
         id: id.clone(),
         peer,
     });
+    drop(announcing);
 
     while let Ok(message) = socket.read() {
         let (opcode, data) = match &message {
@@ -298,14 +329,20 @@ fn serve_device(
                     drop(devices);
                     let _ = device.send(OP_TEXT, b"close");
                 }
-                b"closed" => slot.cleaning_up = false,
+                b"closed" | b"busy" => slot.cleaning_up = false,
                 _ => {}
             }
             continue;
         };
+        // Only a user that opened a session gets what the device sends: one
+        // still in its handshake would get frames before its HTTP response
+        if !user.opening && !user.session {
+            continue;
+        }
         if opcode == OP_TEXT {
             match data {
-                b"ready" => user.session = true,
+                b"ready" => (user.opening, user.session) = (false, true),
+                b"busy" => user.opening = false,
                 b"closed" => user.session = false,
                 _ => {}
             }
@@ -317,6 +354,7 @@ fn serve_device(
     }
 
     writer.shutdown();
+    let announcing = state.announcing.lock().unwrap();
     let mut devices = state.devices.lock().unwrap();
     if devices.get(&id).is_some_and(|s| s.connection == connection) {
         let user = devices.remove(&id).and_then(|s| s.user);
@@ -326,6 +364,7 @@ fn serve_device(
         }
         (state.events)(Event::Disconnected { id });
     }
+    drop(announcing);
     Ok(())
 }
 
@@ -346,18 +385,18 @@ fn serve_user(
             _ => continue,
         };
         let device = {
-            let devices = state.devices.lock().unwrap();
-            match devices.get(&id) {
-                Some(slot)
-                    if slot
-                        .user
-                        .as_ref()
-                        .is_some_and(|u| u.connection == connection) =>
-                {
-                    slot.writer.clone()
-                }
-                _ => break, // The device left
+            let mut devices = state.devices.lock().unwrap();
+            let user = devices
+                .get_mut(&id)
+                .and_then(|slot| slot.user.as_mut().map(|u| (u, &slot.writer)))
+                .filter(|(u, _)| u.connection == connection);
+            let Some((user, device)) = user else {
+                break; // The device left
+            };
+            if opcode == OP_TEXT && data == b"open" && !user.session {
+                user.opening = true;
             }
+            device.clone()
         };
         let _ = device.send(opcode, data);
     }
@@ -379,11 +418,18 @@ fn detach(state: &State, id: &str, connection: u64) {
     {
         return;
     }
-    if slot.user.take().is_some_and(|u| u.session) {
+    let Some(user) = slot.user.take() else {
+        return;
+    };
+    if user.session {
         slot.cleaning_up = true;
         let device = slot.writer.clone();
         drop(devices);
         let _ = device.send(OP_TEXT, b"close");
+    } else if user.opening {
+        // Its answer is on the way: "ready" gets a "close" (serve_device),
+        // "busy" ends it
+        slot.cleaning_up = true;
     }
 }
 
@@ -462,7 +508,7 @@ impl Write for Duplex {
 mod tests {
     use super::*;
     use crate::{
-        codec::{Frame, LOG},
+        codec::{Frame, LOG, MAX_FRAME},
         transport::{Transport, WebSocket},
     };
     use std::sync::mpsc;
@@ -617,6 +663,66 @@ mod tests {
     }
 
     #[test]
+    fn a_user_who_leaves_before_the_answer_keeps_it_from_the_next() {
+        let (listener, events) = start();
+        let mut device = device(&listener);
+        events.recv().unwrap();
+        let address = listener.local_addr();
+        let stream = TcpStream::connect(address).unwrap();
+        let (mut raw, _) = tungstenite::client(format!("ws://{address}/{ID}"), stream).unwrap();
+        raw.send(Message::text("open")).unwrap();
+        expect_text(&mut device, "open");
+        // Gone before the device answered
+        raw.get_ref().shutdown(Shutdown::Both).unwrap();
+        for _ in 0..200 {
+            if !listener.devices()[0].in_use {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let next = thread::spawn(move || user(&listener).map(|ws| (ws, listener)));
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !next.is_finished(),
+            "let in while the first open was unanswered"
+        );
+        // The late answer closes that session; the next user's "open" comes after
+        device.send(Message::text("ready")).unwrap();
+        expect_text(&mut device, "close");
+        device.send(Message::text("closed")).unwrap();
+        expect_text(&mut device, "open");
+        device.send(Message::text("ready")).unwrap();
+        let (ws, listener) = next.join().unwrap().unwrap();
+        assert!(listener.devices()[0].in_use);
+        drop(device);
+        drop(ws);
+    }
+
+    #[test]
+    fn a_busy_answer_to_a_user_who_left_frees_the_device() {
+        let (listener, events) = start();
+        let mut device = device(&listener);
+        events.recv().unwrap();
+        let address = listener.local_addr();
+        let stream = TcpStream::connect(address).unwrap();
+        let (mut raw, _) = tungstenite::client(format!("ws://{address}/{ID}"), stream).unwrap();
+        raw.send(Message::text("open")).unwrap();
+        expect_text(&mut device, "open");
+        raw.get_ref().shutdown(Shutdown::Both).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        device.send(Message::text("busy")).unwrap();
+        let next = thread::spawn(move || {
+            expect_text(&mut device, "open");
+            device.send(Message::text("ready")).unwrap();
+            device
+        });
+        let ws = user(&listener).unwrap();
+        drop(next.join().unwrap());
+        drop(ws);
+    }
+
+    #[test]
     fn a_user_loses_the_device_when_it_disconnects() {
         let (listener, events) = start();
         let mut device = device(&listener);
@@ -636,6 +742,20 @@ mod tests {
             }
         };
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn a_message_bigger_than_a_frame_ends_the_connection() {
+        let (listener, events) = start();
+        let mut device = device(&listener);
+        events.recv().unwrap();
+        device
+            .send(Message::Binary(vec![0; MAX_FRAME + 1].into()))
+            .unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Disconnected { id: ID.into() }
+        );
     }
 
     #[test]

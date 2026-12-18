@@ -106,12 +106,12 @@ fn active_job_is_only_re_armed() {
         (manage::JOB_GET, job_status(Some(manage::sha256(&job)), 0)),
         (manage::JOB_SET, Vec::new()),
     ]);
-    manage::push_job(&mut session, &job, &images, Trigger::AutoOnDetect).unwrap();
+    manage::push_job(&mut session, &job, &images, Trigger::DetectFalling).unwrap();
 
     let wire = wire.borrow();
     let set = JobSetRequest::decode(wire.sent[2].payload.as_slice()).unwrap();
     assert_eq!(set.sha256, manage::sha256(&job));
-    assert_eq!(set.trigger, Trigger::AutoOnDetect as i32);
+    assert_eq!(set.trigger, Trigger::DetectFalling as i32);
 }
 
 #[test]
@@ -130,6 +130,14 @@ fn new_job_is_staged_before_activation() {
     let begin = AssetBeginRequest::decode(wire.sent[1].payload.as_slice()).unwrap();
     assert_eq!(begin.name, STAGED_JOB_NAME);
     assert_eq!(wire.sent[4].opcode, manage::JOB_SET);
+}
+
+#[test]
+fn an_upload_offset_past_the_end_is_refused() {
+    let (mut session, wire) = setup(&[(manage::ASSET_BEGIN, begin_response(false, 100))]);
+    let e = manage::push_asset(&mut session, "fw.bin", &[0; 10]).unwrap_err();
+    assert!(e.to_string().contains("more of this asset"), "{e}");
+    assert_eq!(wire.borrow().sent.len(), 1); // no commit of what it holds
 }
 
 #[test]
@@ -164,6 +172,30 @@ fn run_is_not_finished_while_the_device_is_still_in_it() {
     ]);
     manage::wait_for_run(&mut session, 7, Duration::ZERO).unwrap();
     assert_eq!(wire.borrow().sent.len(), 2);
+}
+
+#[test]
+fn a_run_followed_at_once_by_an_automatic_one_is_seen_or_said_lost() {
+    // Run 7 done, run 8 (an automatic trigger) already started: 7's result stands
+    let next_started = JobStatus {
+        current_run_id: 8,
+        last_result: Some(RunResult {
+            run_id: 7,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (mut session, _) = setup(&[(manage::JOB_GET, next_started.encode_to_vec())]);
+    assert_eq!(
+        manage::wait_for_run(&mut session, 7, Duration::ZERO)
+            .unwrap()
+            .run_id,
+        7
+    );
+    // Run 8 also done between polls: 7's result is gone
+    let (mut session, _) = setup(&[(manage::JOB_GET, job_status(None, 8))]);
+    let e = manage::wait_for_run(&mut session, 7, Duration::ZERO).unwrap_err();
+    assert!(e.to_string().contains("later run"), "{e}");
 }
 
 #[test]
@@ -234,10 +266,11 @@ fn run_entry_becomes_one_json_object() {
             failed_stage: Stage::Verify as i32,
             duration_ms: 1200,
         }),
-        trigger: Trigger::AutoOnDetect as i32,
+        trigger: Trigger::DetectFalling as i32,
         job_name: "widget".to_owned(),
         job_sha256: vec![0xab; 32],
         error_code: 0x105,
+        ..Default::default()
     };
     let mut entry = log_entry(
         (2 << 40) | 7,
@@ -253,9 +286,38 @@ fn run_entry_becomes_one_json_object() {
     assert_eq!(json["type"], "run");
     assert_eq!(json["outcome"], "OUTCOME_FAIL");
     assert_eq!(json["failed_stage"], "STAGE_VERIFY");
-    assert_eq!(json["trigger"], "TRIGGER_AUTO_ON_DETECT");
+    assert_eq!(json["trigger"], "TRIGGER_DETECT_FALLING");
     assert_eq!(json["job_sha256"], "ab".repeat(32));
     assert_eq!(json["error_code"], 0x105);
+    assert!(json.get("script_sha256").is_none() && json.get("results").is_none());
+}
+
+#[test]
+fn script_run_entry_has_hash_and_results() {
+    let run = RunRecord {
+        result: Some(RunResult {
+            run_id: 4,
+            outcome: Outcome::Pass as i32,
+            ..Default::default()
+        }),
+        script_sha256: vec![0xcd; 32],
+        script_pinned: true,
+        results_json: r#"{"vdd":3.29,"ok":true}"#.to_owned(),
+        ..Default::default()
+    };
+    let entry = log_entry(9, LogEntryType::LogEntryRun, run.encode_to_vec());
+    let json = manage::log_entry_json("sn1", &entry);
+    assert_eq!(json["script_sha256"], "cd".repeat(32));
+    assert_eq!(json["script_pinned"], true);
+    assert_eq!(json["results"]["vdd"], 3.29);
+    assert_eq!(json["results"]["ok"], true);
+
+    let broken = RunRecord {
+        results_json: "{cut".to_owned(),
+        ..run
+    };
+    let entry = log_entry(10, LogEntryType::LogEntryRun, broken.encode_to_vec());
+    assert_eq!(manage::log_entry_json("sn1", &entry)["results"], "{cut");
 }
 
 #[test]

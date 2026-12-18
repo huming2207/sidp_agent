@@ -14,20 +14,19 @@ pub fn show(connection: &Connection) -> CommandResult {
     let mut session = connection.open()?;
     let config = session.net_config_get()?;
     let status = session.net_status()?;
-    println!("Networking: {}", if config.enabled { "on" } else { "off" });
-    if !status.device_id.is_empty() {
-        println!("Device ID:  {}", status.device_id);
-    }
-    println!("WiFi:       {}", empty_as_none(&config.wifi_ssid));
+    let stored = |yes: bool| if yes { "stored" } else { "none" };
     println!(
-        "Password:   {}",
-        if config.has_wifi_password {
-            "stored"
-        } else {
-            "none"
-        }
+        "Networking:      {}",
+        if config.enabled { "on" } else { "off" }
     );
-    println!("Server:     {}", empty_as_none(&config.server_url));
+    if !status.device_id.is_empty() {
+        println!("Device ID:       {}", status.device_id);
+    }
+    println!("WiFi:            {}", empty_as_none(&config.wifi_ssid));
+    println!("WiFi password:   {}", stored(config.has_wifi_password));
+    // Needed to use the device over the network
+    println!("Device password: {}", stored(config.has_password));
+    println!("Server:          {}", empty_as_none(&config.server_url));
     let state = match status.state() {
         NetState::Off if config.enabled => "off until the Soul Injector restarts",
         NetState::Off => "off",
@@ -35,9 +34,9 @@ pub fn show(connection: &Connection) -> CommandResult {
         NetState::ServerConnecting => "on WiFi, connecting to the server",
         NetState::Connected => "connected to the server",
     };
-    println!("State:      {state}");
+    println!("State:           {state}");
     if !status.ip.is_empty() {
-        println!("Address:    {} ({} dBm)", status.ip, status.rssi);
+        println!("Address:         {} ({} dBm)", status.ip, status.rssi);
     }
     if status.wifi_reason != 0 {
         println!("Last WiFi disconnect reason: {}", status.wifi_reason);
@@ -75,6 +74,10 @@ impl Secret {
     }
 }
 
+const MAX_SSID: usize = 32;
+const MAX_WIFI_PASSWORD: usize = 64;
+const MAX_SERVER_URL: usize = 127;
+
 /// `network set`.
 pub fn set(
     connection: &Connection,
@@ -87,11 +90,31 @@ pub fn set(
         Some(server) => server,
         None => transport::default_server_url(),
     };
-    if !server_url.starts_with("ws://") {
-        return Err("--server must start with ws://".into());
+    // The device's limits (manage.options, less the terminator), checked
+    // before asking for passwords or touching the device
+    let host = server_url
+        .strip_prefix("ws://")
+        .ok_or("--server must start with ws://")?;
+    if host.split(['/', ':']).next().is_none_or(str::is_empty) {
+        return Err("--server needs a host: ws://HOST[:PORT]/".into());
+    }
+    if server_url.len() > MAX_SERVER_URL {
+        return Err(format!("--server is longer than {MAX_SERVER_URL} bytes").into());
+    }
+    if ssid.is_empty() || ssid.len() > MAX_SSID {
+        return Err(format!("--ssid must be 1 to {MAX_SSID} bytes").into());
     }
     let wifi_password =
         wifi_password.resolve("WiFi password (shown as typed; empty for an open network): ")?;
+    if let Some(p) = &wifi_password
+        && !(p.is_empty() || (8..=MAX_WIFI_PASSWORD).contains(&p.len()))
+    {
+        // WPA's: 8 to 63 characters, or 64 hex digits
+        return Err(format!(
+            "the WiFi password must be empty (an open network) or 8 to {MAX_WIFI_PASSWORD} bytes"
+        )
+        .into());
+    }
     let password = password.resolve("Device password for the network (shown as typed): ")?;
     if password.as_deref() == Some("") {
         return Err("the device password must not be empty".into());

@@ -202,7 +202,12 @@ pub fn build_job(profile: &Profile) -> Result<BuiltJob, String> {
     let target_text = std::fs::read_to_string(target_path)
         .map_err(|e| format!("Cannot read {}: {e}", target_path.display()))?;
     let summary = TargetSummary::parse(&target_text)?;
-    let variant_name = profile.variant.as_deref().filter(|v| !v.is_empty());
+    // With one variant there's nothing to choose and the choice is hidden: a
+    // name kept from another target.yaml must not stop the build
+    let variant_name = profile
+        .variant
+        .as_deref()
+        .filter(|v| !v.is_empty() && summary.needs_variant_choice());
     let Some(variant) = summary.variant(variant_name) else {
         return Err(match variant_name {
             Some(name) => format!("target.yaml has no variant named '{name}'."),
@@ -236,6 +241,8 @@ pub fn build_job(profile: &Profile) -> Result<BuiltJob, String> {
         pre_program: pre_program.as_deref(),
         post_program: post_program.as_deref(),
         images: &hashes,
+        script: None,
+        run_end: compile::RunEnds::default(),
     };
     let compiled = compile::compile(&sources).map_err(|e| e.to_string())?;
     Ok(BuiltJob {
@@ -321,6 +328,8 @@ mod tests {
             pre_program: Some(&read("pre_prog.yaml")),
             post_program: Some(&read("post_prog.yaml")),
             images: &hashes,
+            script: None,
+            run_end: compile::RunEnds::default(),
         })
         .unwrap();
         assert_eq!(job.bytes, expected.job.encode_to_vec());
@@ -335,7 +344,11 @@ mod tests {
             build_job(&profile).unwrap_err(),
             "Choose the firmware to program."
         );
+        // A name from another target.yaml: this one has a single variant
         profile.variant = Some("nope".into());
-        assert!(build_job(&profile).unwrap_err().contains("nope"));
+        assert_eq!(
+            build_job(&profile).unwrap_err(),
+            "Choose the firmware to program."
+        );
     }
 }

@@ -1,14 +1,16 @@
 //! Command-line USB SIDP to local GDB bridge and Soul Injector job manager.
 //! See `sidp-agent --help`.
+mod agent_commands;
 mod commands;
 mod network_commands;
 mod power_commands;
+mod storage_commands;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use commands::{Connection, DeviceSession, JobSource};
+use commands::{Connection, DeviceSession, JobSource, TriggerArg};
 use sidp_agent::{
     listener::{Event, Listener},
-    manage, power,
+    power,
     session::{self, ResetKind},
 };
 use std::{
@@ -117,6 +119,126 @@ enum Command {
         #[command(subcommand)]
         command: NetworkCommand,
     },
+    /// Where the device keeps jobs and the log: its SD card or internal flash.
+    Storage {
+        #[command(subcommand)]
+        command: StorageCommand,
+    },
+    /// Serve an LLM agent over MCP (stdio): it runs JavaScript on the device
+    /// that observes and drives the target. Observing, halting and resuming
+    /// are allowed; writes, flash and reset need the --allow-* flags.
+    Mcp {
+        #[command(flatten)]
+        connection: Connection,
+        #[command(flatten)]
+        options: agent_commands::AgentOptions,
+        /// The target firmware's ELF, to name code addresses.
+        #[arg(long)]
+        elf: Option<PathBuf>,
+    },
+    /// Run JavaScript on the device against the target, as an agent session does.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// Leave a module watching the target on the device, with no computer
+    /// attached, through disconnects and restarts; it records incidents.
+    Trap {
+        #[command(subcommand)]
+        command: TrapCommand,
+    },
+    /// The incidents traps recorded on the device.
+    Incident {
+        #[command(subcommand)]
+        command: IncidentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrapCommand {
+    /// Arm an ES module as the device's trap, replacing the armed one.
+    Arm {
+        #[command(flatten)]
+        connection: Connection,
+        #[command(flatten)]
+        options: agent_commands::TrapOptions,
+        /// The module; bundle local imports into it.
+        file: PathBuf,
+    },
+    /// Show the trap's state.
+    Status {
+        #[command(flatten)]
+        connection: Connection,
+    },
+    /// Disarm the trap; the target is left as it is.
+    Disarm {
+        #[command(flatten)]
+        connection: Connection,
+    },
+}
+
+#[derive(Subcommand)]
+enum IncidentCommand {
+    /// List the incidents on the device.
+    List {
+        #[command(flatten)]
+        connection: Connection,
+    },
+    /// Print an incident as JSON.
+    Show {
+        #[command(flatten)]
+        connection: Connection,
+        id: u32,
+        /// The target firmware's ELF, to name code addresses.
+        #[arg(long)]
+        elf: Option<PathBuf>,
+    },
+    /// Delete an incident, or all of them.
+    Rm {
+        #[command(flatten)]
+        connection: Connection,
+        /// The incident's ID; the device takes 0 as all of them, so that needs --all.
+        #[arg(
+            required_unless_present = "all",
+            conflicts_with = "all",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        id: Option<u32>,
+        /// Delete every incident.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Evaluate a script and print its value as JSON.
+    Eval {
+        #[command(flatten)]
+        connection: Connection,
+        #[command(flatten)]
+        options: agent_commands::AgentOptions,
+        /// JavaScript; top-level await works.
+        code: String,
+        /// How long to wait for the value, in milliseconds.
+        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..=60000))]
+        wait_ms: u64,
+    },
+    /// Run an ES module, then print the session's events as JSON lines.
+    Run {
+        #[command(flatten)]
+        connection: Connection,
+        #[command(flatten)]
+        options: agent_commands::AgentOptions,
+        /// The module; bundle local imports into it.
+        file: PathBuf,
+        /// How long to print events; 0 until stopped.
+        #[arg(long, default_value_t = 0.0, value_parser = parse_seconds)]
+        seconds: f64,
+        /// The target firmware's ELF, to name code addresses.
+        #[arg(long)]
+        elf: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -126,7 +248,7 @@ enum NetworkCommand {
         #[command(flatten)]
         connection: Connection,
     },
-    /// Store WiFi and server settings over USB; the device uses them after a restart.
+    /// Store WiFi and server settings; the device uses them after a restart.
     Set {
         #[command(flatten)]
         connection: Connection,
@@ -152,10 +274,29 @@ enum NetworkCommand {
         #[arg(long)]
         keep_password: bool,
     },
-    /// Turn networking off over USB; the stored settings are kept.
+    /// Turn networking off; the stored settings are kept.
     Off {
         #[command(flatten)]
         connection: Connection,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageCommand {
+    /// Show where jobs and the log are kept, and the SD card's state.
+    Show {
+        #[command(flatten)]
+        connection: Connection,
+    },
+    /// Erase the SD card and set it up for this device (USB only). The device
+    /// restarts and formats it while starting; the internal flash is left alone.
+    Format {
+        #[command(flatten)]
+        connection: Connection,
+        /// The card's serial number (from `storage show`), to format without
+        /// being asked to type it.
+        #[arg(long, value_name = "SERIAL")]
+        yes_format: Option<String>,
     },
 }
 
@@ -262,10 +403,13 @@ enum JobCommand {
         #[command(flatten)]
         connection: Connection,
         #[command(flatten)]
-        source: JobSource,
-        /// Also run the job whenever a target is plugged in.
-        #[arg(long)]
-        auto: bool,
+        source: Box<JobSource>, // boxed: PathBufs are large on Windows
+        /// What else starts a run (`job run` always can): `falling` or
+        /// `rising`, an edge on the detect input (a button or harness to
+        /// GND falls); `swd`, a target starting to answer on SWD; `manual`,
+        /// nothing. Kept on the device across restarts.
+        #[arg(long, value_enum, default_value_t = TriggerArg::Falling)]
+        trigger: TriggerArg,
     },
     /// Run the device's job once.
     Run {
@@ -290,6 +434,16 @@ enum JobCommand {
     },
 }
 
+/// A number of seconds, 0 to a year: NaN, negative or infinite ones would
+/// panic or never end.
+fn parse_seconds(text: &str) -> Result<f64, String> {
+    let seconds: f64 = text.parse().map_err(|e| format!("{e}"))?;
+    if !(0.0..=365.0 * 24.0 * 3600.0).contains(&seconds) {
+        return Err("must be 0 to 31536000 (a year)".into());
+    }
+    Ok(seconds)
+}
+
 fn main() -> ExitCode {
     let Err(error) = run(Cli::parse().command) else {
         return ExitCode::SUCCESS;
@@ -298,7 +452,7 @@ fn main() -> ExitCode {
         Some(session::Error::Status(status)) => {
             eprintln!(
                 "error: {} (status {status})",
-                manage::describe_status(*status)
+                sidp_agent::agent::describe_status(*status)
             );
         }
         _ => eprintln!("error: {error}"),
@@ -346,13 +500,25 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         } => commands::log_pull(&connection, &output, no_ack),
         Command::Power { command } => run_power_command(command),
         Command::Serve { listen } => {
+            // Users must reach it over loopback: an address of one network
+            // card alone would leave them nothing to connect to
+            let ip = listen.ip();
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                return Err(format!(
+                    "--listen {listen}: programs here connect over loopback, so listen on all \
+                     addresses (0.0.0.0:{port} or [::]:{port}) or on a loopback one",
+                    port = listen.port()
+                )
+                .into());
+            }
             let listener = Listener::start(listen, |event| match event {
                 Event::Connected { id, peer } => println!("{id} connected from {peer}"),
                 Event::Disconnected { id } => println!("{id} disconnected"),
             })?;
             let port = listener.local_addr().port();
+            let here = if ip.is_ipv6() { "[::1]" } else { "127.0.0.1" };
             println!(
-                "Listening on {}. Use a device with --port ws://127.0.0.1:{port}/DEVICE_ID",
+                "Listening on {}. Use a device with --port ws://{here}:{port}/DEVICE_ID",
                 listener.local_addr()
             );
             loop {
@@ -377,6 +543,55 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 network_commands::Secret::new(new_password, keep_password),
             ),
             NetworkCommand::Off { connection } => network_commands::off(&connection),
+        },
+        Command::Storage { command } => match command {
+            StorageCommand::Show { connection } => storage_commands::show(&connection),
+            StorageCommand::Format {
+                connection,
+                yes_format,
+            } => storage_commands::format(&connection, yes_format),
+        },
+        Command::Mcp {
+            connection,
+            options,
+            elf,
+        } => agent_commands::mcp(&connection, &options, elf.as_deref()),
+        Command::Agent { command } => match command {
+            AgentCommand::Eval {
+                connection,
+                options,
+                code,
+                wait_ms,
+            } => agent_commands::eval(&connection, &options, &code, wait_ms),
+            AgentCommand::Run {
+                connection,
+                options,
+                file,
+                seconds,
+                elf,
+            } => agent_commands::run(&connection, &options, &file, seconds, elf.as_deref()),
+        },
+        Command::Trap { command } => match command {
+            TrapCommand::Arm {
+                connection,
+                options,
+                file,
+            } => agent_commands::trap_arm(&connection, &options, &file),
+            TrapCommand::Status { connection } => agent_commands::trap_status(&connection),
+            TrapCommand::Disarm { connection } => agent_commands::trap_disarm(&connection),
+        },
+        Command::Incident { command } => match command {
+            IncidentCommand::List { connection } => agent_commands::incident_list(&connection),
+            IncidentCommand::Show {
+                connection,
+                id,
+                elf,
+            } => agent_commands::incident_show(&connection, id, elf.as_deref()),
+            IncidentCommand::Rm {
+                connection,
+                id,
+                all: _,
+            } => agent_commands::incident_rm(&connection, id.unwrap_or(0)),
         },
     }
 }
@@ -410,8 +625,8 @@ fn run_job_command(command: JobCommand) -> Result<(), Box<dyn std::error::Error>
         JobCommand::Push {
             connection,
             source,
-            auto,
-        } => commands::job_push(&connection, &source, auto),
+            trigger,
+        } => commands::job_push(&connection, &source, trigger.into()),
         JobCommand::Run { connection, wait } => commands::job_run(&connection, wait),
         JobCommand::Status { connection } => commands::job_status(&connection),
         JobCommand::Cancel { connection, run_id } => commands::job_cancel(&connection, run_id),
@@ -483,4 +698,17 @@ fn serve_gdb(
         served.requests
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    /// Clap checks argument definitions only in debug builds, at parse time; this
+    /// catches clashes (e.g. two `--timeout-ms` from flattened options) in tests.
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 }

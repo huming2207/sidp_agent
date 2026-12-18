@@ -47,7 +47,9 @@ pub fn is_network(path: &str) -> bool {
 
 /// The device ID of a device on WiFi.
 pub fn device_id(path: &str) -> Option<&str> {
-    path.strip_prefix("ws://")?.rsplit('/').next()
+    // ws://HOST:PORT/ID: without the slash there is no ID, not "HOST:PORT"
+    let (_, id) = path.strip_prefix("ws://")?.rsplit_once('/')?;
+    (!id.is_empty()).then_some(id)
 }
 
 fn from_infos(infos: Vec<SerialPortInfo>) -> Vec<Port> {
@@ -141,5 +143,7 @@ mod tests {
             Some("7CDFA1B2C3D4")
         );
         assert_eq!(device_id("/dev/ttyACM0"), None);
+        assert_eq!(device_id("ws://127.0.0.1:80"), None); // not "127.0.0.1:80"
+        assert_eq!(device_id("ws://127.0.0.1:80/"), None);
     }
 }

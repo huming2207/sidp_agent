@@ -50,7 +50,7 @@ pub fn serve<T: Transport>(
     };
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_read_timeout(Some(Duration::from_millis(1)))?;
+    stream.set_read_timeout(Some(RUN_READ_WAIT))?;
     let mut reader = stream.try_clone()?;
     let buffered = Buffered {
         stream,
@@ -59,7 +59,15 @@ pub fn serve<T: Transport>(
     let mut machine = GdbStub::new(buffered).run_state_machine(&mut target)?;
     let mut input = VecDeque::new();
     let mut polled = Instant::now();
+    let mut waiting_idle = false;
     loop {
+        // A read returns as soon as GDB sends, so the wait bounds only how
+        // often an idle loop wakes; running, it bounds how late a stop is seen
+        let idle = matches!(machine, Machine::Idle(_));
+        if idle != waiting_idle {
+            reader.set_read_timeout(Some(if idle { IDLE_READ_WAIT } else { RUN_READ_WAIT }))?;
+            waiting_idle = idle;
+        }
         if matches!(machine, Machine::Idle(_)) {
             // Halted: GDB's packets come first, so wait on its socket (in
             // next_byte) and drain whatever the device already sent. While the
@@ -76,11 +84,7 @@ pub fn serve<T: Transport>(
             },
             Machine::Running(state) => {
                 if let Some(stop) = target.session.stop() {
-                    let signal = match stop.reason {
-                        4 => Signal::SIGINT,
-                        6 | 8 => Signal::SIGSEGV,
-                        _ => Signal::SIGTRAP,
-                    };
+                    let signal = stop_signal(stop.reason);
                     state.report_stop(&mut target, SingleThreadStopReason::Signal(signal))?
                 } else {
                     match next_byte(&mut reader, &mut input)? {
@@ -90,11 +94,19 @@ pub fn serve<T: Transport>(
                 }
             }
             Machine::CtrlCInterrupt(state) => {
-                target.session.halt()?;
-                state.interrupt_handled(
-                    &mut target,
-                    Some(SingleThreadStopReason::Signal(Signal::SIGINT)),
-                )?
+                if target.session.stop().is_some() {
+                    // Already halted: GDB was idle, or the target stopped as
+                    // the ^C crossed it. gdbstub keeps a reason given now
+                    // and reports it right after GDB's next continue, with
+                    // the target running; a stop that crossed the ^C is
+                    // reported from Running with its own reason.
+                    state.interrupt_handled(&mut target, None::<SingleThreadStopReason<u32>>)?
+                } else {
+                    target.session.halt()?;
+                    let reason = target.session.stop().map_or(HALT_REQUEST, |s| s.reason);
+                    let signal = SingleThreadStopReason::Signal(stop_signal(reason));
+                    state.interrupt_handled(&mut target, Some(signal))?
+                }
             }
             Machine::Disconnected(state) => {
                 let clean_detach = matches!(
@@ -111,6 +123,22 @@ pub fn serve<T: Transport>(
         };
     }
 }
+/// How long one read of GDB's socket waits: halted, and while the target runs.
+const IDLE_READ_WAIT: Duration = Duration::from_millis(20);
+const RUN_READ_WAIT: Duration = Duration::from_millis(1);
+
+/// SIDP stop reason of a halt request.
+const HALT_REQUEST: u8 = 4;
+
+/// The signal GDB is told for a SIDP stop reason.
+fn stop_signal(reason: u8) -> Signal {
+    match reason {
+        HALT_REQUEST => Signal::SIGINT,
+        6 | 8 => Signal::SIGSEGV,
+        _ => Signal::SIGTRAP,
+    }
+}
+
 /// GDB's side of the connection, sent a packet at a time.
 ///
 /// gdbstub writes a reply byte by byte, and with TCP_NODELAY each byte would be

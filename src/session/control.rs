@@ -1,6 +1,12 @@
 //! Desired hardware breakpoints, run, halt and detach.
 use super::*;
 
+/// Least time to allow a reset: the device may wait 3 s for the core to halt
+/// first, then 1 s for the reset.
+const RESET_TIMEOUT: Duration = Duration::from_secs(10);
+/// The probe's hardware breakpoints match only below this address.
+const FPB_CODE_LIMIT: u32 = 0x2000_0000;
+
 impl<T: Transport> Session<T> {
     /// Add a hardware breakpoint locally; the full set is installed by RUN.
     pub fn add_breakpoint(&mut self, address: u32) -> Result<()> {
@@ -20,6 +26,14 @@ impl<T: Transport> Session<T> {
                 .any(|r| r.contains(u64::from(address), 2) && r.flags & 4 != 0)
         {
             return Err(Error::State("breakpoint address is not executable/aligned"));
+        }
+        // The probe's FPB comparators only match in the code region; RUN
+        // would refuse a breakpoint in RAM (NO_BREAKPOINT_SLOT), which GDB
+        // can only take as fatal
+        if address >= FPB_CODE_LIMIT {
+            return Err(Error::State(
+                "hardware breakpoints only work below 0x20000000 (code, not RAM)",
+            ));
         }
         let id = self.next_breakpoint;
         self.next_breakpoint = id
@@ -62,7 +76,19 @@ impl<T: Transport> Session<T> {
     }
     /// Reset the target and await the stop at its reset vector.
     pub fn reset_halt(&mut self, kind: ResetKind) -> Result<()> {
-        self.empty_request(0x22, vec![kind as u8, 0, 0, 0])?;
+        let timeout = self.timeout.max(RESET_TIMEOUT);
+        match self.request_within(0x22, vec![kind as u8, 0, 0, 0], timeout) {
+            Ok(body) if body.is_empty() => {}
+            Ok(_) => return self.wire_error(invalid("unexpected response payload")),
+            // Refused before anything was done: the old stop still holds
+            Err(e @ Error::Status(2 | 3)) => return Err(e),
+            Err(e) => {
+                // It may have reset the target, and has lost it (TARGET_LOST
+                // comes after this answer): the old stop is gone either way
+                self.stop = None;
+                return Err(e);
+            }
+        }
         self.stop = None;
         self.wait_stopped()
     }

@@ -1,7 +1,7 @@
 //! target.yaml conversion, keeping the checks the firmware parser made.
 use super::source::{
-    AlgorithmSource, FlashProperties, ImageSource, RangeSource, RegionSource, SelfTestSource,
-    TargetFile, Variant,
+    AlgorithmSource, FlashProperties, ImageSource, RangeSource, RegionSource, SectorSource,
+    SelfTestSource, TargetFile, Variant,
 };
 use super::{CompileError, Result, check_count, check_len, optional_u32, to_u32};
 use crate::job::memory_region::Kind;
@@ -187,8 +187,15 @@ fn apply_flash_properties(
     properties: &FlashProperties,
 ) -> Result<()> {
     if let Some(range) = &properties.address_range {
-        algorithm.flash_start = Some(to_u32(range.start, "address_range.start")?);
-        algorithm.flash_end = Some(to_u32(range.end, "address_range.end")?);
+        let start = to_u32(range.start, "address_range.start")?;
+        let end = to_u32(range.end, "address_range.end")?;
+        if end <= start {
+            return Err(CompileError(format!(
+                "address_range.end 0x{end:x} must be past address_range.start 0x{start:x}"
+            )));
+        }
+        algorithm.flash_start = Some(start);
+        algorithm.flash_end = Some(end);
     }
     algorithm.page_size = optional_u32(properties.page_size, "page_size")?.unwrap_or(0);
     algorithm.erased_byte_value = optional_u32(properties.erased_byte_value, "erased_byte_value")?;
@@ -196,7 +203,56 @@ fn apply_flash_properties(
         optional_u32(properties.program_page_timeout, "program_page_timeout")?;
     algorithm.erase_sector_timeout_ms =
         optional_u32(properties.erase_sector_timeout, "erase_sector_timeout")?;
+    if let Some(sectors) = &properties.sectors {
+        algorithm.sectors = convert_sectors(algorithm, sectors)?;
+    }
     Ok(())
+}
+
+/// The erase sector map, checked as the firmware checks it: ascending ranges
+/// from offset 0, each whole sectors of its size up to the next range, the
+/// last one up to the end of the flash.
+fn convert_sectors(
+    algorithm: &FlashAlgorithm,
+    sectors: &[SectorSource],
+) -> Result<Vec<SectorRange>> {
+    if sectors.is_empty() {
+        return Ok(Vec::new());
+    }
+    check_count(sectors.len(), MAX_SECTOR_RANGES, "flash sector ranges")?;
+    let (Some(start), Some(end)) = (algorithm.flash_start, algorithm.flash_end) else {
+        return Err(CompileError("flash sectors need address_range".into()));
+    };
+    let flash_len = end
+        .checked_sub(start)
+        .filter(|&len| len > 0)
+        .ok_or_else(|| CompileError("address_range end must be above its start".into()))?;
+    let ranges = sectors
+        .iter()
+        .map(|s| {
+            Ok(SectorRange {
+                offset: to_u32(s.address, "sectors.address")?,
+                size: to_u32(s.size, "sectors.size")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (i, r) in ranges.iter().enumerate() {
+        let next = ranges.get(i + 1).map_or(flash_len, |n| n.offset);
+        let whole = r.size != 0
+            && (i != 0 || r.offset == 0)
+            && r.offset < next
+            && next <= flash_len
+            && (next - r.offset) % r.size == 0;
+        if !whole {
+            return Err(CompileError(format!(
+                "flash sectors: entry {i} (address {:#x}, size {:#x}) must be whole sectors from the \
+                 previous entry's end up to the next entry or the end of the flash ({flash_len:#x}), \
+                 the first at address 0",
+                r.offset, r.size
+            )));
+        }
+    }
+    Ok(ranges)
 }
 
 /// Decodes the base64 algorithm blob; block scalars may contain whitespace.
@@ -227,7 +283,14 @@ fn convert_esp32(file: &TargetFile, variant: &Variant) -> Result<Esp32> {
     let chip = variant.chip.clone().ok_or_else(|| {
         CompileError("esp32 family requires a 'chip' name (e.g. esp32s31)".into())
     })?;
+    if chip.is_empty() {
+        return Err(CompileError("esp32 'chip' must not be empty".into()));
+    }
     check_len(&chip, MAX_CHIP_LEN, "chip")?;
+    let baud = optional_u32(variant.baud, "baud")?.unwrap_or(DEFAULT_ESP32_BAUD);
+    if baud == 0 {
+        return Err(CompileError("esp32 'baud' must not be 0".into()));
+    }
 
     let pins = file.control_pins.as_ref();
     let reset_level = pins.and_then(|p| p.reset_assert_level.as_deref());
@@ -235,7 +298,7 @@ fn convert_esp32(file: &TargetFile, variant: &Variant) -> Result<Esp32> {
     Ok(Esp32 {
         chip,
         flash_size_kb: optional_u32(variant.flash_size_kb, "flash_size_kb")?,
-        baud: optional_u32(variant.baud, "baud")?.unwrap_or(DEFAULT_ESP32_BAUD),
+        baud,
         reset_assert_high: is_assert_high(reset_level, "reset_assert_level")?,
         boot_assert_high: is_assert_high(boot_level, "boot_assert_level")?,
         images: convert_images(&variant.images)?,

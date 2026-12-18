@@ -81,6 +81,8 @@ pub fn record(
 
     let info = session.power_info()?;
     power::check_start(&info, &request)?;
+    // Before the profiler starts: a file that can't be written stops nothing
+    let mut out = BufWriter::new(File::create(output)?);
     let (sender, receiver) = mpsc::channel();
     session.set_power_sink(Some(Box::new(move |message| {
         let _ = sender.send(message);
@@ -93,7 +95,6 @@ pub fn record(
         start.sample_period_us
     );
 
-    let mut out = BufWriter::new(File::create(output)?);
     writeln!(out, "time_s,current_a,vin_v,vout_v,range,settling,gap")?;
     let mut summary = Summary::default();
     let mut samples = Vec::new();
@@ -129,6 +130,7 @@ pub fn record(
             Some((_, at)) if at.elapsed() >= DRAIN_TIME => break,
             Some(_) => {}
             None if Instant::now() > deadline => {
+                out.flush()?; // what came is kept
                 session.power_stop()?;
                 return Err("the device did not stop measuring".into());
             }
@@ -210,12 +212,16 @@ impl Summary {
             return;
         }
         let count = self.count as f64;
-        println!(
-            "{} samples over {:.3} s ({:.0} per second)",
-            self.count,
-            self.last_t_s,
-            count / self.last_t_s.max(f64::MIN_POSITIVE)
-        );
+        if self.last_t_s > 0.0 {
+            println!(
+                "{} samples over {:.3} s ({:.0} per second)",
+                self.count,
+                self.last_t_s,
+                count / self.last_t_s
+            );
+        } else {
+            println!("{} samples", self.count); // one, or all at once: no rate
+        }
         println!(
             "Current: average {:.3} uA, min {:.3} uA, max {:.3} uA",
             self.sum_a / count * 1e6,

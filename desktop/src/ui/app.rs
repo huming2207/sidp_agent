@@ -181,6 +181,8 @@ pub struct AppView {
     pub(super) summary: Option<Result<TargetSummary, String>>,
     pub(super) readiness: Readiness,
     check_task: Option<Task<()>>,
+    /// The latest GDB search; a new one replaces (cancels) it.
+    gdb_scan: Option<Task<()>>,
 
     pub(super) ports: Vec<Port>,
     pub(super) device: Option<DeviceSnapshot>,
@@ -305,6 +307,7 @@ impl AppView {
             summary: None,
             readiness: Readiness::Checking,
             check_task: None,
+            gdb_scan: None,
             ports: Vec::new(),
             device: None,
             device_error: None,
@@ -457,7 +460,7 @@ impl AppView {
             }
         });
         on_change(&self.target_input, |this, value, window, cx| {
-            this.edit_profile(window, cx, |p| p.target = non_empty_path(value));
+            this.edit_profile(window, cx, |p| p.set_target(non_empty_path(value)));
         });
         on_change(&self.elf_input, |this, value, window, cx| {
             this.edit_profile(window, cx, |p| p.elf = non_empty_path(value));
@@ -648,7 +651,7 @@ impl AppView {
 
         // Without a usable target.yaml, offer the Cortex-M firmware image,
         // which is what most profiles need.
-        let wanted: Vec<String> = match self.summary.as_ref() {
+        let mut wanted: Vec<String> = match self.summary.as_ref() {
             None => vec![sidp_agent::manage::FIRMWARE_NAME.to_owned()],
             Some(Ok(summary)) => summary
                 .variant(profile.variant.as_deref())
@@ -656,6 +659,10 @@ impl AppView {
                 .unwrap_or_default(),
             Some(Err(_)) => self.image_inputs.iter().map(|i| i.name.clone()).collect(),
         };
+        // One field per file: an image programmed at two offsets is listed
+        // twice, and two fields would share an element ID
+        let mut seen = std::collections::BTreeSet::new();
+        wanted.retain(|name| seen.insert(name.clone()));
         if wanted.iter().eq(self.image_inputs.iter().map(|i| &i.name)) {
             return;
         }
@@ -853,6 +860,7 @@ impl AppView {
             multiple: false,
             prompt: Some(prompt.into()),
         });
+        let profile = self.state.selected;
         cx.spawn_in(window, async move |this, cx| {
             let path = match receiver.await {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
@@ -870,7 +878,16 @@ impl AppView {
             };
             if let Some(path) = path {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.set_path(field, path, window, cx)
+                    // Chosen for the profile it was asked for, not the one shown now
+                    if this.state.selected == profile {
+                        this.set_path(field, path, window, cx);
+                    } else {
+                        this.add_log(
+                            Level::Warning,
+                            "Another profile was chosen meanwhile; the file was not set",
+                        );
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -902,7 +919,7 @@ impl AppView {
         }
         // `set_value` emits no change event, so the profile is updated here.
         match field {
-            PathField::Target => self.edit_profile(window, cx, |p| p.target = Some(path)),
+            PathField::Target => self.edit_profile(window, cx, |p| p.set_target(Some(path))),
             PathField::Elf => self.edit_profile(window, cx, |p| p.elf = Some(path)),
             PathField::PreProgram => self.edit_profile(window, cx, |p| p.pre_program = Some(path)),
             PathField::PostProgram => {
@@ -960,7 +977,8 @@ impl AppView {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        // Kept in _tasks, every rescan added one for as long as the app ran
+        self.gdb_scan = Some(task);
     }
 
     fn refresh_gdb_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1016,11 +1034,15 @@ impl AppView {
                 let ports = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut ports = ports::list()?;
+                        // Devices on WiFi are listed whether or not USB's can be
+                        let (mut ports, error) = match ports::list() {
+                            Ok(ports) => (ports, None),
+                            Err(error) => (Vec::new(), Some(error)),
+                        };
                         if let Some(listener) = &listener {
                             ports.extend(ports::network(listener));
                         }
-                        Ok(ports)
+                        (ports, error)
                     })
                     .await;
                 if this
@@ -1037,38 +1059,41 @@ impl AppView {
 
     fn on_ports(
         &mut self,
-        ports: Result<Vec<Port>, String>,
+        (ports, error): (Vec<Port>, Option<String>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ports = match ports {
-            Ok(ports) => ports,
-            Err(error) => {
-                if !self.ports.is_empty() {
-                    self.add_log(Level::Warning, format!("Cannot list USB ports: {error}"));
-                }
-                Vec::new()
-            }
-        };
+        if let Some(error) = error
+            && !self.ports.is_empty()
+        {
+            self.add_log(Level::Warning, format!("Cannot list USB ports: {error}"));
+        }
         if ports == self.ports {
             return;
         }
-        let was_present = self.selected_port().is_some();
+        let before = self.selected_port().map(|p| p.serial.clone());
+        let was_present = before.is_some();
         self.ports = ports;
 
-        // Keep the remembered device; otherwise use the first Soul Injector.
-        if self.selected_port().is_none()
-            && let Some(port) = self.ports.iter().find(|p| p.soul_injector)
-        {
-            self.state.port = Some(port.path.clone());
-            self.save_soon(cx);
+        // Keep the remembered device; otherwise use the first Soul Injector,
+        // once nothing runs: what an operation on the old one reports (a
+        // refused password, its error) must not land on the new one
+        if !self.is_busy() {
+            self.adopt_first_device(cx);
         }
+        // Another device on the same port (swapped between two scans) is new
+        let swapped = was_present
+            && self
+                .selected_port()
+                .is_some_and(|p| Some(&p.serial) != before.as_ref());
         match self.selected_port() {
-            Some(port) if !was_present => {
+            Some(port) if !was_present || swapped => {
                 self.add_log(
                     Level::Info,
                     format!("{} connected on {}", port.product, port.path),
                 );
+                self.device = None; // another device's, or none
+                self.device_error = None;
                 self.inspect(window, cx);
             }
             None if was_present => {
@@ -1079,6 +1104,16 @@ impl AppView {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// With the remembered device gone, the first Soul Injector plugged in.
+    fn adopt_first_device(&mut self, cx: &mut Context<Self>) {
+        if self.selected_port().is_none()
+            && let Some(port) = self.ports.iter().find(|p| p.soul_injector)
+        {
+            self.state.port = Some(port.path.clone());
+            self.save_soon(cx);
+        }
     }
 
     /// The chosen device, when it is plugged in.
@@ -1201,7 +1236,10 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| {
                 match stored {
                     Ok(Some((_, secret))) => {
-                        if let Ok(password) = String::from_utf8(secret) {
+                        // One typed while the keychain answered wins
+                        if let Ok(password) = String::from_utf8(secret)
+                            && !this.passwords.contains_key(&path)
+                        {
                             this.passwords.insert(path, password);
                             this.inspect(window, cx);
                         }
@@ -1431,12 +1469,11 @@ impl AppView {
             Event::Gdb(state) => self.gdb_state = state,
             Event::Network(snapshot) => self.show_network(snapshot, window, cx),
             // Ask again; the failure itself explains why.
-            Event::LoginRefused => {
-                if let Some(path) = self.selected_port().map(|p| p.path.clone()) {
-                    self.passwords.remove(&path);
-                    if let Some(id) = ports::device_id(&path) {
-                        cx.delete_credentials(&credential_url(id)).detach();
-                    }
+            // The device that refused it, not whichever is chosen now
+            Event::LoginRefused { port } => {
+                self.passwords.remove(&port);
+                if let Some(id) = ports::device_id(&port) {
+                    cx.delete_credentials(&credential_url(id)).detach();
                 }
             }
             Event::PowerZero { serial, zero } => {
@@ -1455,19 +1492,32 @@ impl AppView {
         if activity == Some(Activity::Debug) {
             self.end_power_with_debug(cx);
         }
-        let Some(activity) = activity else {
-            return;
-        };
-        match outcome {
-            Outcome::Done(message) if message.is_empty() => {}
-            Outcome::Done(message) => {
-                self.add_log(Level::Success, message.clone());
-                if !matches!(activity, Activity::Debug | Activity::Power) {
-                    window.push_notification(Notification::success(message), cx);
+        if let Some(activity) = activity {
+            match outcome {
+                Outcome::Done(message) if message.is_empty() => {}
+                Outcome::Done(message) => {
+                    self.add_log(Level::Success, message.clone());
+                    if !matches!(activity, Activity::Debug | Activity::Power) {
+                        window.push_notification(Notification::success(message), cx);
+                    }
                 }
+                Outcome::Cancelled => self.add_log(Level::Info, "Stopped"),
+                Outcome::Failed(message) => self.report_failure(activity, message, window, cx),
             }
-            Outcome::Cancelled => self.add_log(Level::Info, "Stopped"),
-            Outcome::Failed(message) => self.report_failure(activity, message, window, cx),
+        }
+        // A device that came while this ran, the one used gone
+        if self.selected_port().is_none() {
+            self.adopt_first_device(cx);
+            if let Some(port) = self.selected_port() {
+                let text = format!("{} connected on {}", port.product, port.path);
+                self.add_log(Level::Info, text);
+                self.device = None;
+                self.device_error = None;
+                self.inspect(window, cx);
+            }
+        } else if self.device.is_none() && self.device_error.is_none() {
+            // Plugged in while this ran: inspect() waited for it
+            self.inspect(window, cx);
         }
     }
 

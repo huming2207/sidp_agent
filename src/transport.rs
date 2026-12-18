@@ -1,6 +1,6 @@
 //! Complete-frame transport boundary. USB uses SLIP; WebSocket carries one
 //! SIDP frame per binary message.
-use crate::codec::{Frame, SlipDecoder, slip_encode};
+use crate::codec::{Frame, MAX_FRAME, SlipDecoder, slip_encode};
 use serialport::SerialPort;
 use std::{
     collections::VecDeque,
@@ -8,7 +8,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
-use tungstenite::Message;
+use tungstenite::{Message, protocol::WebSocketConfig};
 
 /// Ordered SIDP message transport for a single physical connection.
 ///
@@ -65,9 +65,7 @@ impl UsbCdc {
     /// exclusively for PTY tests: real Soul Injector firmware requires DTR.
     /// Baud rate is CDC line coding, not the target's SWD clock.
     pub fn open(path: &str, baud: u32, settle: Duration, control_dtr: bool) -> io::Result<Self> {
-        let mut port = serialport::new(path, baud)
-            .timeout(Duration::from_millis(20))
-            .open()?;
+        let mut port = open_port(path, baud, PERMISSION_RETRY)?;
         if control_dtr {
             port.write_data_terminal_ready(false)?;
             std::thread::sleep(Duration::from_millis(100));
@@ -85,6 +83,39 @@ impl UsbCdc {
         };
         std::thread::sleep(settle);
         Ok(result)
+    }
+}
+
+/// A port node that just appeared (the device restarted) refuses opening
+/// until udev has set its group and mode: that is retried for this long.
+const PERMISSION_RETRY: Duration = Duration::from_secs(1);
+
+/// Opens `path`, retrying "permission denied" for up to `retry`. Past that it
+/// is the user's permissions, and the error says what to check.
+fn open_port(path: &str, baud: u32, retry: Duration) -> io::Result<Box<dyn SerialPort>> {
+    let deadline = Instant::now() + retry;
+    loop {
+        match serialport::new(path, baud)
+            .timeout(Duration::from_millis(20))
+            .open()
+        {
+            Ok(port) => return Ok(port),
+            Err(e) => {
+                let e = io::Error::from(e);
+                if e.kind() != io::ErrorKind::PermissionDenied {
+                    return Err(e);
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{path}: {e} (is this user in the group that owns the port, e.g. dialout?)"
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 }
 
@@ -194,9 +225,15 @@ impl Drop for UsbCdc {
 pub const WEBSOCKET_PORT: u16 = 80;
 /// Time allowed for the WebSocket opening handshake and the closing message.
 const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the device may take to accept a connection, or to clean up the
-/// target after one (it retries cleanup for up to 3 s).
+/// How long the device may take to answer "open" or "close".
 const WEBSOCKET_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long connect() waits for a device cleaning up after its last user:
+/// a target that doesn't halt gets 6 tries of a 3 s halt, 0.5 s apart.
+const WEBSOCKET_CLEANUP_WAIT: Duration = Duration::from_secs(25);
+
+/// Messages read past a receive's deadline, so a frame queued behind pings
+/// or a bad frame isn't left for the next poll.
+const LATE_READS: u32 = 16;
 
 /// A Soul Injector connected over WiFi.
 ///
@@ -241,7 +278,7 @@ impl WebSocket {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(WEBSOCKET_HANDSHAKE_TIMEOUT))?;
         stream.set_write_timeout(Some(WEBSOCKET_HANDSHAKE_TIMEOUT))?;
-        let socket = tungstenite::accept(stream)
+        let socket = tungstenite::accept_with_config(stream, Some(websocket_config()))
             .map_err(|e| io::Error::other(format!("WebSocket handshake with {peer}: {e}")))?;
         Self::open(socket, peer)
     }
@@ -251,7 +288,7 @@ impl WebSocket {
     /// desktop app.
     /// While the device cleans up after its last user, this waits for it.
     pub fn connect(address: &str, device_id: &str) -> io::Result<Self> {
-        let deadline = Instant::now() + WEBSOCKET_SESSION_TIMEOUT;
+        let deadline = Instant::now() + WEBSOCKET_CLEANUP_WAIT;
         loop {
             match Self::try_connect(address, device_id) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
@@ -277,7 +314,11 @@ impl WebSocket {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(WEBSOCKET_HANDSHAKE_TIMEOUT))?;
         stream.set_write_timeout(Some(WEBSOCKET_HANDSHAKE_TIMEOUT))?;
-        let socket = match tungstenite::client(format!("ws://{address}/{device_id}"), stream) {
+        let socket = match tungstenite::client::client_with_config(
+            format!("ws://{address}/{device_id}"),
+            stream,
+            Some(websocket_config()),
+        ) {
             Ok((socket, _)) => socket,
             Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))) => {
                 let (kind, text) = match response.status().as_u16() {
@@ -356,7 +397,9 @@ impl WebSocket {
                 Err(tungstenite::Error::Io(e))
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
                     ) => {}
                 Err(e) => return Err(websocket_error(e)),
             }
@@ -373,6 +416,16 @@ impl WebSocket {
             .as_mut()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
     }
+}
+
+/// WebSocket limits for SIDP: one frame per message, at most `MAX_FRAME`
+/// bytes. tungstenite's defaults (16 MiB frames, 64 MiB messages) would let
+/// any peer on the network make this computer buffer that much.
+pub(crate) fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(2 * MAX_FRAME)
+        .max_frame_size(Some(MAX_FRAME))
+        .max_message_size(Some(MAX_FRAME))
 }
 
 /// A socket timeout; zero means no timeout to the OS, so wait at least 1 ms.
@@ -406,6 +459,9 @@ impl Transport for WebSocket {
 
     fn receive(&mut self, timeout: Duration) -> io::Result<Option<Frame>> {
         let deadline = Instant::now() + timeout;
+        // Past the deadline, messages already here are still read (a frame
+        // may wait behind a ping), but not forever
+        let mut late_reads = 0;
         loop {
             let time = deadline.saturating_duration_since(Instant::now());
             let socket = self.socket()?;
@@ -432,7 +488,18 @@ impl Transport for WebSocket {
                         "the Soul Injector ended the connection; USB may have taken over",
                     ));
                 }
+                Ok(Message::Ping(_)) => {
+                    // tungstenite queues the pong until the next read or
+                    // write; with nobody polling, the device would give up
+                    match socket.flush() {
+                        Ok(()) => {}
+                        Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                        }
+                        Err(e) => return Err(websocket_error(e)),
+                    }
+                }
                 Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(tungstenite::Error::Io(e))
                     if matches!(
                         e.kind(),
@@ -444,7 +511,10 @@ impl Transport for WebSocket {
                 Err(e) => return Err(websocket_error(e)),
             }
             if Instant::now() >= deadline {
-                return Ok(None);
+                late_reads += 1;
+                if late_reads > LATE_READS {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -617,6 +687,37 @@ mod tests {
     }
 
     #[test]
+    fn websocket_poll_answers_a_ping_and_takes_the_frame_behind_it() {
+        let address = free_address();
+        let frame = Frame {
+            kind: LOG,
+            opcode: 0x210,
+            id: 0,
+            payload: vec![7; 20],
+        };
+        let sent = frame.clone();
+        let (pinged_tx, pinged) = std::sync::mpsc::channel();
+        let device = std::thread::spawn(move || {
+            let mut socket = fake_device(address, "ready");
+            socket.send(Message::Ping(vec![1].into())).unwrap();
+            socket
+                .send(Message::Binary(sent.encode().unwrap().into()))
+                .unwrap();
+            pinged_tx.send(()).unwrap();
+            match socket.read().unwrap() {
+                Message::Pong(data) => assert_eq!(data.as_ref(), [1]),
+                other => panic!("{other:?}"),
+            }
+        });
+        let mut ws = WebSocket::accept(address, Duration::from_secs(5)).unwrap();
+        pinged.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50)); // both on this side's socket
+        assert_eq!(ws.receive(Duration::ZERO).unwrap(), Some(frame));
+        device.join().unwrap(); // got the pong with no further reads here
+        ws.socket = None; // the device is gone: no "close"
+    }
+
+    #[test]
     fn websocket_reports_a_device_busy_over_usb() {
         let address = free_address();
         let device = std::thread::spawn(move || fake_device(address, "busy"));
@@ -647,5 +748,63 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod open_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn unreadable_file(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("sidp-open-{}-{name}", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        path
+    }
+
+    /// root (or CAP_DAC_OVERRIDE) opens a mode 000 file anyway: nothing to test then.
+    fn can_open_anyway(path: &std::path::Path) -> bool {
+        std::fs::File::open(path).is_ok()
+    }
+
+    #[test]
+    fn permission_denied_is_retried_until_the_mode_changes() {
+        let path = unreadable_file("late");
+        if can_open_anyway(&path) {
+            return;
+        }
+        let p2 = path.clone();
+        let fixer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::set_permissions(&p2, std::fs::Permissions::from_mode(0o600)).unwrap();
+        });
+        let start = Instant::now();
+        let result = open_port(path.to_str().unwrap(), 115200, Duration::from_secs(2));
+        fixer.join().unwrap();
+        // Past the permission check it fails as a non-tty, which is the point:
+        // it got that far only by retrying.
+        let Err(err) = result else {
+            panic!("a regular file isn't a serial port");
+        };
+        assert_ne!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn permission_denied_gives_up_with_a_hint() {
+        let path = unreadable_file("never");
+        if can_open_anyway(&path) {
+            return;
+        }
+        let start = Instant::now();
+        let err = open_port(path.to_str().unwrap(), 115200, Duration::from_millis(200))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("dialout"), "{err}");
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        std::fs::remove_file(&path).unwrap();
     }
 }

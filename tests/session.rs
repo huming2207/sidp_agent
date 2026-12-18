@@ -97,13 +97,13 @@ fn attach_requests_connect_under_reset_only_when_asked() {
 }
 #[test]
 fn snapshot_hits_and_run_invalidation() {
-    let (mut session, wire) = setup(15);
+    let (mut session, wire) = setup_with_flash(0x0800_0000, 0x4_0000);
     assert_eq!(session.read_registers(&[0, 13]).unwrap()[&0], Some(7));
     let mut bytes = [0; 4];
     session.read_memory(0x20000100, &mut bytes).unwrap();
     assert_eq!(bytes, [1, 2, 3, 4]);
     assert_eq!(session.request_count(), 1);
-    session.add_breakpoint(0x20000000).unwrap();
+    session.add_breakpoint(0x0800_0000).unwrap();
     assert_eq!(wire.borrow().sent.len(), 1);
     wire.borrow_mut().incoming.push_back(response(0x20, 2, &[]));
     session.run(false).unwrap();
@@ -116,6 +116,15 @@ fn snapshot_hits_and_run_invalidation() {
     session.poll(Duration::from_millis(1)).unwrap();
     assert_eq!(session.read_registers(&[0]).unwrap()[&0], None);
     assert_eq!(session.request_count(), 2);
+}
+#[test]
+fn hardware_breakpoints_in_ram_are_refused() {
+    // RAM is executable, but the FPB matches only below 0x20000000: RUN would
+    // refuse it, which GDB can only take as fatal
+    let (mut session, _) = setup_with_flash(0x0800_0000, 0x4_0000);
+    let e = session.add_breakpoint(0x2000_0100).unwrap_err();
+    assert!(e.to_string().contains("below 0x20000000"), "{e}");
+    session.add_breakpoint(0x0800_0100).unwrap();
 }
 #[test]
 fn timeout_and_wrong_response_close_without_replay() {
@@ -211,6 +220,16 @@ fn failed_reset_keeps_the_session_open() {
     assert!(session.reset_halt(ResetKind::System).is_err());
     assert!(!session.is_closed());
     assert_eq!(session.stop().unwrap().id, 1);
+}
+#[test]
+fn a_reset_that_fails_on_the_target_forgets_the_old_stop() {
+    let (mut session, wire) = setup(15);
+    let mut timed_out = response(0x22, 2, &[]);
+    timed_out.payload = 5i32.to_le_bytes().to_vec(); // STATUS_TIMEOUT: the target is lost
+    wire.borrow_mut().incoming.push_back(timed_out);
+    assert!(session.reset_halt(ResetKind::Nrst).is_err());
+    assert!(!session.is_closed());
+    assert!(session.stop().is_none());
 }
 #[test]
 fn detach_closes_the_physical_connection() {
@@ -401,4 +420,276 @@ fn flash_reads_are_exact_with_the_cache_off() {
         assert_eq!(last_read(&wire), (0x0800_0004, 4));
     }
     assert_eq!(session.request_count(), 3); // attach and both reads
+}
+
+fn incident_part(id: u32, total: u32, data: &[u8]) -> Frame {
+    let part = sidp_agent::agent::proto::IncidentReadResponse {
+        total,
+        data: data.to_vec(),
+    };
+    response(sidp_agent::agent::INCIDENT_READ, id, &part.encode_to_vec())
+}
+
+#[test]
+fn an_incident_that_grows_while_read_is_read_again() {
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    wire.borrow_mut().incoming.extend([
+        incident_part(1, 6000, &[1; 4096]),
+        incident_part(2, 6100, &[2; 1904]), // appended to meanwhile
+        incident_part(3, 6100, &[3; 4096]),
+        incident_part(4, 6100, &[4; 2004]),
+    ]);
+    let mut session = Session::new(Script(wire.clone()), Duration::from_millis(20));
+    let data = session.incident_read(5).unwrap();
+    assert_eq!(data.len(), 6100);
+    assert_eq!((data[0], data[6099]), (3, 4)); // all from the second read
+    assert!(!wire.borrow().closed);
+}
+
+#[test]
+fn a_capture_replaced_while_read_is_refused() {
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    let part = |id, total, data: &[u8]| {
+        let p = sidp_agent::agent::proto::CaptureReadResponse {
+            total,
+            data: data.to_vec(),
+        };
+        response(sidp_agent::agent::CAPTURE_READ, id, &p.encode_to_vec())
+    };
+    wire.borrow_mut()
+        .incoming
+        .extend([part(1, 5000, &[1; 4096]), part(2, 4500, &[2; 404])]);
+    let mut session = Session::new(Script(wire.clone()), Duration::from_millis(20));
+    let e = session.capture_read(3).unwrap_err();
+    assert!(e.to_string().contains("replaced"), "{e}");
+}
+
+fn login_reply(id: u32, payload: sidp_agent::login::messages::Sec2Payload) -> Frame {
+    let data = sidp_agent::login::messages::SessionData {
+        sec_ver: 2,
+        sec2: Some(payload),
+    };
+    response(sidp_agent::manage::LOGIN, id, &data.encode_to_vec())
+}
+
+fn challenge() -> sidp_agent::login::messages::Sec2Payload {
+    sidp_agent::login::messages::Sec2Payload {
+        msg: 1,
+        sr0: Some(sidp_agent::login::messages::Response0 {
+            status: 0,
+            device_pubkey: vec![5; 384],
+            device_salt: vec![1; 16],
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_device_that_cannot_prove_the_password_is_disconnected() {
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    wire.borrow_mut().incoming.extend([
+        login_reply(1, challenge()),
+        login_reply(
+            2,
+            sidp_agent::login::messages::Sec2Payload {
+                msg: 3,
+                sr1: Some(sidp_agent::login::messages::Response1 {
+                    status: 0,
+                    device_proof: vec![0; 64],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let mut session = Session::new(Script(wire.clone()), Duration::from_millis(20));
+    let e = session.login("secret").unwrap_err();
+    assert!(e.to_string().contains("could not prove"), "{e}");
+    assert!(wire.borrow().closed);
+}
+
+#[test]
+fn a_login_reply_of_the_wrong_kind_is_refused() {
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    let mut wrong = challenge();
+    wrong.msg = 3; // response 1 where response 0 belongs
+    wire.borrow_mut().incoming.push_back(login_reply(1, wrong));
+    let mut session = Session::new(Script(wire.clone()), Duration::from_millis(20));
+    assert!(session.login("secret").is_err());
+    assert!(wire.borrow().closed);
+}
+
+#[test]
+fn a_zero_measurement_ends_when_the_profiler_stops_by_itself() {
+    let (mut session, wire) = setup(15);
+    let stopped = power::Stopped {
+        reason: power::StopReason::StopNoSupply as i32,
+        samples: 0,
+        dropped_frames: 0,
+    };
+    wire.borrow_mut().incoming.extend([
+        response(
+            power::POWER_START,
+            2,
+            &power::StartResponse::default().encode_to_vec(),
+        ),
+        Frame {
+            kind: EVENT,
+            opcode: power::POWER_STOPPED,
+            id: 0,
+            payload: stopped.encode_to_vec(),
+        },
+    ]);
+    let started = std::time::Instant::now();
+    let e = session
+        .power_measure_zero(
+            &power::PowerInfo::default(),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("no supply"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(1)); // not the 5 s it asked for
+}
+
+/// GDB's bytes for `packet`: $packet#checksum.
+fn gdb_packet(packet: &str) -> Vec<u8> {
+    let sum = packet.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+    format!("${packet}#{sum:02x}").into_bytes()
+}
+
+/// A device that answers each request when it is sent: `replies` are the
+/// frames for each opcode, in order.
+struct Answering {
+    wire: Rc<RefCell<Wire>>,
+    replies: Vec<(u16, Vec<Frame>)>,
+}
+impl Transport for Answering {
+    fn send(&mut self, frame: &Frame, _: Duration) -> io::Result<()> {
+        let mut wire = self.wire.borrow_mut();
+        wire.sent.push(frame.clone());
+        if let Some(i) = self.replies.iter().position(|(op, _)| *op == frame.opcode) {
+            let (_, frames) = self.replies.remove(i);
+            // A response carries the id of the request it answers
+            wire.incoming.extend(frames.into_iter().map(|mut f| {
+                if f.kind == RESPONSE {
+                    f.id = frame.id;
+                }
+                f
+            }));
+        }
+        Ok(())
+    }
+    fn receive(&mut self, _: Duration) -> io::Result<Option<Frame>> {
+        Ok(self.wire.borrow_mut().incoming.pop_front())
+    }
+    fn close(&mut self) {
+        self.wire.borrow_mut().closed = true;
+    }
+}
+
+#[test]
+fn a_ctrl_c_while_halted_isnt_reported_after_the_next_continue() {
+    use std::io::{Read, Write};
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    let mut breakpoint = stopped(2, false);
+    breakpoint.payload[6] = 1; // reason: breakpoint
+    let [attached, first_stop] = attach_frames(15);
+    let mut already_halted = response(0x21, 2, &[]);
+    already_halted.payload = 11i32.to_le_bytes().to_vec();
+    let transport = Answering {
+        wire: wire.clone(),
+        replies: vec![
+            (1, vec![attached, first_stop]),
+            (0x20, vec![response(0x20, 2, &[]), breakpoint]), // RUN, then the stop
+            (2, vec![response(2, 3, &[])]),                   // DETACH
+            (0x21, vec![already_halted]),                     // HALT, if it is sent
+        ],
+    };
+    let mut session = Session::new(transport, Duration::from_millis(20));
+    session.attach().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let gdb = std::thread::spawn(move || {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut read = |stream: &mut std::net::TcpStream| {
+            let mut buf = [0; 512];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                seen.extend(&buf[..n]);
+            }
+        };
+        stream.write_all(&[0x03]).unwrap(); // ^C with the target halted
+        read(&mut stream);
+        stream.write_all(&gdb_packet("c")).unwrap();
+        read(&mut stream);
+        stream.write_all(b"+").unwrap();
+        stream.write_all(&gdb_packet("D")).unwrap();
+        read(&mut stream);
+        String::from_utf8_lossy(&seen).into_owned()
+    });
+    sidp_agent::gdb::serve(listener, session, false).unwrap();
+    let seen = gdb.join().unwrap();
+    assert!(
+        seen.contains("S05") || seen.contains("T05"),
+        "the breakpoint's stop: {seen}"
+    );
+    assert!(
+        !seen.contains("T02") && !seen.contains("S02"),
+        "a stale SIGINT: {seen}"
+    );
+}
+
+#[test]
+fn a_continue_that_passes_a_signal_runs_the_target() {
+    use std::io::{Read, Write};
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    let mut breakpoint = stopped(2, false);
+    breakpoint.payload[6] = 1;
+    let [attached, first_stop] = attach_frames(15);
+    let transport = Answering {
+        wire: wire.clone(),
+        replies: vec![
+            (1, vec![attached, first_stop]),
+            (0x20, vec![response(0x20, 0, &[]), breakpoint]),
+            (2, vec![response(2, 0, &[])]),
+        ],
+    };
+    let mut session = Session::new(transport, Duration::from_millis(20));
+    session.attach().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let gdb = std::thread::spawn(move || {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut read = |stream: &mut std::net::TcpStream| {
+            let mut buf = [0; 512];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                seen.extend(&buf[..n]);
+            }
+        };
+        // What GDB sends to continue after a fault it reported as SIGSEGV
+        stream.write_all(&gdb_packet("vCont;C0b")).unwrap();
+        read(&mut stream);
+        stream.write_all(b"+").unwrap();
+        stream.write_all(&gdb_packet("D")).unwrap();
+        read(&mut stream);
+        String::from_utf8_lossy(&seen).into_owned()
+    });
+    sidp_agent::gdb::serve(listener, session, false).unwrap();
+    let seen = gdb.join().unwrap();
+    assert!(seen.contains("S05") || seen.contains("T05"), "{seen}");
+    assert!(wire.borrow().sent.iter().any(|f| f.opcode == 0x20)); // RUN was sent
 }

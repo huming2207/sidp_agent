@@ -9,12 +9,18 @@ package si.manage;
 
 message DeviceInfo {
     string serial = 1;
-    string firmware_version = 2;
+    string firmware_version = 2; // Release version from version.txt, e.g. "2026.11.0".
     uint32 storage_total_kb = 3;
     uint32 storage_free_kb = 4;
     uint64 log_newest_id = 5; // Newest production log entry; 0 when empty.
     uint64 log_acked_id = 6;  // Entries up to this ID have been collected.
-    bool log_full = 7;        // Runs are refused: the log needs collecting, or a log write failed (until restart).
+    bool log_full = 7;        // Runs are refused: the log needs collecting, a log write failed (until restart), or the SD card in use doesn't answer.
+    string js_version = 8;    // QuickJS-NG version job scripts run on, e.g. "0.18.0"; empty without script support.
+    uint32 js_arena_kb = 9;   // Memory a script may use.
+    bool js_network = 10;     // Scripts may use esp:ws (Script.network).
+    string firmware_commit = 11; // Commit the firmware was built from, e.g. "58b55e2"; empty when unknown.
+    bool firmware_modified = 12; // The build had uncommitted changes, so firmware_commit isn't all of it.
+    string hardware = 13;        // Board revision the firmware was built for, e.g. "8" or "7.1".
 }
 
 // Sets the device clock for this boot; the first request after boot wins.
@@ -36,9 +42,13 @@ message AssetBeginResponse {
     uint32 offset = 2;
 }
 
+// What starts a run of the active job, besides JOB_RUN_ONCE (which always
+// can). Kept in NVS; a device with none stored uses DETECT_FALLING.
 enum Trigger {
-    TRIGGER_MANUAL = 0;         // Runs only on JOB_RUN_ONCE.
-    TRIGGER_AUTO_ON_DETECT = 1; // Also runs whenever a target is plugged in.
+    TRIGGER_MANUAL = 0;         // Only JOB_RUN_ONCE: no automatic runs.
+    TRIGGER_DETECT_FALLING = 1; // The detect input falls: a button or harness pulling it to GND.
+    TRIGGER_DETECT_RISING = 2;  // The detect input rises.
+    TRIGGER_DETECT_SWD = 3;     // A target starts answering on SWD (polled); runs again only after it went away.
 }
 
 // Activates the job uploaded as asset "job.pb.new". Setting the active
@@ -114,10 +124,13 @@ message BootRecord {
 
 message RunRecord {
     RunResult result = 1;
-    Trigger trigger = 2; // MANUAL: requested over SIDP; AUTO_ON_DETECT: target plugged in.
+    Trigger trigger = 2; // MANUAL: requested over SIDP; otherwise the detection that started it.
     string job_name = 3;
     bytes job_sha256 = 4;
     int32 error_code = 5; // ESP-IDF esp_err_t of a failed run; 0 otherwise.
+    bytes script_sha256 = 6; // SHA-256 of the script the run loaded; empty without one.
+    bool script_pinned = 7;  // The job pinned that hash (Script.sha256).
+    string results_json = 8; // JSON object the script built with log.record()/log.check(); empty without.
 }
 
 message LogReadRequest {
@@ -179,4 +192,68 @@ message NetStatus {
     uint32 wifi_reason = 4;   // Last WiFi disconnect reason (wifi_err_reason_t); 0 if none.
     bool network_session = 5; // SIDP is being served over the network now.
     string device_id = 6;     // Factory WiFi MAC, 12 hex digits: names the device to the agent.
+}
+
+// Storage: STORAGE_INFO (0x0160) and STORAGE_FORMAT (0x0161).
+//
+// The device keeps jobs and the production log on its SD card or, without a
+// usable card, on its internal flash. It looks for the card once, at boot,
+// and uses it when the card is this device's and the internal flash log holds
+// no run the host hasn't acknowledged.
+//
+// While the device uses its card it checks every second that the card still
+// answers. When it doesn't, runs are refused (STATUS_STORAGE_LOST) until the
+// same card answers again; StorageInfo.card_loss says what happened.
+//
+// STORAGE_FORMAT is accepted over USB only, and not during a run or a debug
+// session, or with a trap armed (STATUS_TRAP_ARMED: disarm it first). The format
+// happens at the next boot: the device restarts after answering, and
+// StorageInfo.last_format says how it went. It erases the card, never the
+// internal flash.
+
+enum StorageMedium {
+    STORAGE_INTERNAL_FLASH = 0;
+    STORAGE_SD_CARD = 1;
+}
+
+enum CardState {
+    CARD_ABSENT = 0;      // No card answered at boot.
+    CARD_READY = 1;       // Set up by this device.
+    CARD_NOT_SET_UP = 2;  // No partition table, another layout, or no readable volume: STORAGE_FORMAT sets it up.
+    CARD_OTHER_PROBE = 3; // Set up by another device.
+    CARD_FAILED = 4;      // Answered, but could not be identified or read; card_error says why.
+}
+
+enum CardLoss {
+    LOSS_NONE = 0;        // The card in use answers, or no card is in use.
+    LOSS_REMOVED = 1;     // The card in use stopped answering: put it back.
+    LOSS_OTHER_CARD = 2;  // Another card answers in its place: put the first one back, or restart.
+    LOSS_WRITES_LOST = 3; // The card is back, but a write failed while it was out: restart.
+}
+
+enum FormatResult {
+    FORMAT_NONE = 0;         // No format was asked for.
+    FORMAT_DONE = 1;
+    FORMAT_FAILED = 2;       // last_format_error says why.
+    FORMAT_CARD_CHANGED = 3; // Another card, or none, was in at the restart: nothing was formatted.
+    FORMAT_INTERRUPTED = 4;  // The device restarted during the format.
+}
+
+message StorageInfo {
+    StorageMedium medium = 1;     // Where jobs and the log are kept this boot.
+    CardState card = 2;
+    int32 card_error = 3;         // esp_err_t of the card step that failed; 0 if none.
+    string card_name = 4;         // Product name from the card's CID, e.g. "SE32G".
+    uint32 card_manufacturer = 5; // CID manufacturer ID.
+    uint32 card_serial = 6;       // CID serial number.
+    uint64 card_bytes = 7;
+    bool flash_log_unacked = 8;   // The internal flash log holds runs the host hasn't acknowledged; a ready card is used from the boot after they are.
+    uint64 format_token = 9;      // For STORAGE_FORMAT: new each boot; 0 when the card can't be formatted.
+    FormatResult last_format = 10; // The last format asked for.
+    int32 last_format_error = 11; // esp_err_t when last_format is FORMAT_FAILED.
+    CardLoss card_loss = 12;      // Whether the card in use was lost since boot.
+}
+
+message StorageFormatRequest {
+    uint64 token = 1; // StorageInfo.format_token of this boot.
 }

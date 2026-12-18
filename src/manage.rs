@@ -49,11 +49,17 @@ pub const NET_CONFIG_SET: u16 = 0x0141;
 pub const NET_STATUS: u16 = 0x0142;
 /// LOGIN opcode: one step of the password login (`login` module).
 pub const LOGIN: u16 = 0x0150;
+/// STORAGE_INFO opcode.
+pub const STORAGE_INFO: u16 = 0x0160;
+/// STORAGE_FORMAT opcode: USB only; the device restarts and formats its SD card.
+pub const STORAGE_FORMAT: u16 = 0x0161;
 
 /// Status returned while the production log must be collected before a run.
 pub const STATUS_LOG_FULL: i32 = 30;
 /// Status of every request over the network before the login, and of a failed login.
 pub const STATUS_UNAUTHORIZED: i32 = 31;
+/// Status of a run asked for while the SD card the device uses doesn't answer.
+pub const STATUS_STORAGE_LOST: i32 = 32;
 
 /// Asset name a new job is uploaded under before JOB_SET activates it.
 pub const STAGED_JOB_NAME: &str = "job.pb.new";
@@ -103,6 +109,11 @@ pub fn push_asset<T: Transport>(session: &mut Session<T>, name: &str, data: &[u8
     }
 
     let mut offset = begin.offset as usize;
+    if offset > data.len() {
+        return Err(crate::session::Error::State(
+            "the device holds more of this asset than it is long",
+        ));
+    }
     while offset < data.len() {
         let end = data.len().min(offset + MAX_CHUNK);
         session.asset_write(offset as u32, &data[offset..end])?;
@@ -136,6 +147,8 @@ pub fn push_job<T: Transport>(
 
 /// Polls JOB_GET until run `run_id` has a result and the device has left the
 /// run. The result appears first, while the device still writes its log entry.
+/// The device keeps only the last result: one a later run (an automatic
+/// trigger) replaced between polls is gone, and that is an error.
 pub fn wait_for_run<T: Transport>(
     session: &mut Session<T>,
     run_id: u32,
@@ -143,11 +156,16 @@ pub fn wait_for_run<T: Transport>(
 ) -> Result<RunResult> {
     loop {
         let status: JobStatus = session.job_get()?;
-        if status.current_run_id == 0
-            && let Some(result) = status.last_result
-            && result.run_id == run_id
-        {
-            return Ok(result);
+        if let Some(result) = status.last_result {
+            if result.run_id == run_id && status.current_run_id != run_id {
+                return Ok(result);
+            }
+            if result.run_id > run_id {
+                return Err(crate::session::Error::State(
+                    "a later run replaced this run's result before it was read; \
+                     `sidp-agent log pull` has it",
+                ));
+            }
         }
         std::thread::sleep(interval);
     }
@@ -158,10 +176,16 @@ pub fn describe_status(status: i32) -> &'static str {
     match status {
         2 => "rejected by the device (bad argument, missing file or hash mismatch)",
         3 => "not supported by this firmware",
-        4 => "device busy: a programming run is in progress",
+        4 => {
+            "device busy: a programming run, GDB, an agent session or an exclusive trap has the target"
+        }
         STATUS_LOG_FULL => "production log full: collect it with `sidp-agent log pull`",
+        crate::agent::STATUS_TRAP_ARMED => "a trap is armed on the device: disarm it first",
         STATUS_UNAUTHORIZED => {
             "login refused: wrong password, or the Soul Injector's password was changed"
+        }
+        STATUS_STORAGE_LOST => {
+            "the Soul Injector's SD card doesn't answer: `sidp-agent storage show` says what to do"
         }
         _ => "device error (see the device log)",
     }
@@ -179,6 +203,8 @@ pub fn read_log<T: Transport>(
             return Ok(entries);
         };
         if last.id <= after_id {
+            // A wire error closes the session, as every Error::Io does
+            session.close();
             return Err(crate::session::Error::Io(codec::invalid(
                 "production log entry ID did not advance",
             )));
@@ -226,6 +252,14 @@ fn add_run_fields(json: &mut serde_json::Value, run: &RunRecord) {
     json["job_name"] = run.job_name.clone().into();
     json["job_sha256"] = hex(&run.job_sha256).into();
     json["error_code"] = run.error_code.into();
+    if !run.script_sha256.is_empty() {
+        json["script_sha256"] = hex(&run.script_sha256).into();
+        json["script_pinned"] = run.script_pinned.into();
+    }
+    if !run.results_json.is_empty() {
+        json["results"] = serde_json::from_str(&run.results_json)
+            .unwrap_or_else(|_| run.results_json.clone().into());
+    }
 }
 
 /// Protobuf name of an enum value, or the number when this build does not know it.

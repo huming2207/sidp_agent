@@ -27,6 +27,15 @@ impl AppView {
     pub fn open_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_busy() {
             self.network = None;
+            // Not the last device's: empty until this one's are read
+            for input in [
+                &self.ssid_input,
+                &self.server_input,
+                &self.wifi_password_input,
+                &self.device_password_input,
+            ] {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
             self.start(Activity::Network, Operation::ReadNetwork, cx);
         }
         let view = cx.entity();
@@ -124,7 +133,13 @@ impl AppView {
                                 .primary()
                                 .label("Save to the Soul Injector")
                                 .loading(busy && this.running_activity() == Some(Activity::Network))
-                                .disabled(busy || this.selected_port().is_none())
+                                // Unread, it wouldn't know a WiFi password is stored, and an
+                                // empty field would replace it with an open network
+                                .disabled(
+                                    busy
+                                        || this.selected_port().is_none()
+                                        || this.network.is_none(),
+                                )
                                 .on_click(move |_, window, cx| {
                                     save.update(cx, |this, cx| this.save_network(window, cx))
                                 }),

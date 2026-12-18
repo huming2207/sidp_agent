@@ -10,8 +10,8 @@ use super::{
 use crate::{
     platform,
     power::{
-        self, Capture, CaptureEvent, DURATIONS, DeviceFeed, DeviceSetting, Range, Recording,
-        SAMPLE_RATES, Source, Stats,
+        self, Capture, CaptureEvent, DURATIONS, DeviceFeed, DeviceSetting, MAX_SAMPLES, Range,
+        Recording, SAMPLE_RATES, Source, Stats,
     },
     worker::Level,
 };
@@ -273,8 +273,22 @@ impl PowerView {
         loop {
             match events.try_recv() {
                 Ok(CaptureEvent::Samples(samples)) => {
-                    self.recording.extend(&samples);
+                    let room = MAX_SAMPLES.saturating_sub(self.recording.len());
+                    self.recording.extend(&samples[..samples.len().min(room)]);
                     changed = true;
+                    if samples.len() > room {
+                        // Memory: a recording only grows while it runs
+                        if let Some(capture) = &self.capture {
+                            capture.stop();
+                        }
+                        self.error = Some(
+                            format!(
+                                "The recording is full ({} at this rate); export it and start another.",
+                                power::format_time(self.recording.duration())
+                            )
+                            .into(),
+                        );
+                    }
                 }
                 Ok(CaptureEvent::Ended(result)) => {
                     self.error = result.err().map(Into::into);
@@ -430,9 +444,12 @@ impl PowerView {
         let directory = platform::data_dir().unwrap_or_else(std::env::temp_dir);
         let _ = std::fs::create_dir_all(&directory);
         let receiver = cx.prompt_for_new_path(&directory, Some("power.csv"));
-        let recording = self.recording.clone();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = receiver.await else {
+                return;
+            };
+            // Only now, and only the part to save: a cancelled dialog copies nothing
+            let Ok(excerpt) = this.update(cx, |view, _| view.recording.excerpt(from, to)) else {
                 return;
             };
             let written = cx
@@ -442,7 +459,7 @@ impl PowerView {
                     async move {
                         let file = std::fs::File::create(&path)?;
                         let mut out = std::io::BufWriter::new(file);
-                        recording.write_csv(from, to, &mut out)?;
+                        excerpt.write_csv(&mut out)?;
                         std::io::Write::flush(&mut out)
                     }
                 })
@@ -1199,7 +1216,7 @@ impl Render for PowerView {
                 ))
             })
             .when_some(self.error.clone(), |this, error| {
-                this.child(notice(Level::Info, error, cx))
+                this.child(notice(Level::Error, error, cx)) // why the capture ended
             })
             .child(readouts)
             .child(chart)

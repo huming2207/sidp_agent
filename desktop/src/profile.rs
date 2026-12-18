@@ -122,6 +122,16 @@ impl Profile {
         }
     }
 
+    /// Uses another target.yaml. The variant chosen from the old one goes: a
+    /// file with one variant hides the choice, so a stale name couldn't be
+    /// changed and every build failed with "no variant named".
+    pub fn set_target(&mut self, target: Option<PathBuf>) {
+        if target != self.target {
+            self.variant = None;
+        }
+        self.target = target;
+    }
+
     /// The folder relative paths and terminals start from: the ELF's or
     /// target.yaml's folder.
     pub fn project_dir(&self) -> Option<&Path> {
@@ -247,7 +257,8 @@ impl State {
 
     /// Writes the state atomically: a crash never leaves half a file.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
+        // A bare file name's parent is "": create_dir_all("") fails
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
@@ -266,6 +277,15 @@ impl State {
             if profile.debug.port == 0 {
                 profile.debug.port = DEFAULT_GDB_PORT;
             }
+        }
+        // 0 in an edited file: every request would time out at once, and
+        // the listener would take a port no device is set up to reach
+        let defaults = Settings::default();
+        if self.settings.timeout_ms == 0 {
+            self.settings.timeout_ms = defaults.timeout_ms;
+        }
+        if self.settings.listen_port == 0 {
+            self.settings.listen_port = defaults.listen_port;
         }
     }
 
@@ -374,5 +394,29 @@ mod tests {
         state.remove_selected();
         assert_eq!(state.profiles.len(), 1);
         assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn zero_settings_get_their_defaults() {
+        let mut state = State::default();
+        state.settings.timeout_ms = 0;
+        state.settings.listen_port = 0;
+        state.normalize();
+        assert_eq!(state.settings.timeout_ms, 5000);
+        assert_eq!(
+            state.settings.listen_port,
+            sidp_agent::transport::WEBSOCKET_PORT
+        );
+    }
+
+    #[test]
+    fn another_target_forgets_the_variant() {
+        let mut p = Profile::named("t");
+        p.set_target(Some("/work/a.yaml".into()));
+        p.variant = Some("big".into());
+        p.set_target(Some("/work/a.yaml".into())); // the same file: kept
+        assert_eq!(p.variant.as_deref(), Some("big"));
+        p.set_target(Some("/work/b.yaml".into()));
+        assert_eq!(p.variant, None);
     }
 }

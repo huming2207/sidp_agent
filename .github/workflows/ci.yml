@@ -22,6 +22,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - name: Install stable Rust with checks
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -31,20 +33,44 @@ jobs:
       - run: cargo test --locked
       - run: cargo doc --locked --no-deps
 
+  desktop:
+    # A workspace of its own (desktop/Cargo.lock): the jobs above don't build it
+    name: Desktop app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install stable Rust and GPUI's libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libfreetype-dev libfontconfig-dev
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - run: cargo fmt --all -- --check
+        working-directory: desktop
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: desktop
+      - run: cargo test --locked
+        working-directory: desktop
+
   e2e:
     name: GDB to C++ SIDP session
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - name: Checkout compatible firmware protocol fixture
         uses: actions/checkout@v4
         with:
           repository: huming2207/sidp_client
-          ref: 8f56ff4622075038d8b1a5c3be509c9c26c1e70d
+          ref: ef6df72a1b1e2a2d25e30fe48c4585f1500a2f67
           path: sidp-client-fixture
       - name: Check schema copies match sidp_client
         run: |
-          for file in job.proto job.options manage.proto manage.options power.proto power.options; do
+          for file in job.proto job.options manage.proto manage.options power.proto power.options agent.proto agent.options; do
             diff "proto/$file" "sidp-client-fixture/proto/$file"
           done
       - name: Install host tools
